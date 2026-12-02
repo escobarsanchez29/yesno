@@ -36,6 +36,22 @@ export function grossValue(yes: number, no: number, yesPrice: number): number {
 }
 
 /**
+ * The YES percentage a RESOLVED row shows (§32). A resolved market's
+ * final price is 100% YES when YES won and 0% when NO won — the live
+ * view of the CURRENT round, or the 50% seed before the first poll,
+ * must never stand in for it: after a reload, the resolved round-19
+ * row showed "(YES at 50%)", which is round #20's live price, while
+ * the same row before the reload had shown "(YES at 100.0%)" from its
+ * own view. Returns null when the winner is unknown (unresolved) so
+ * the caller falls back to the view/seed price.
+ */
+export function resolvedYesPct(winner: "yes" | "no" | null): number | null {
+  if (winner === "yes") return 100;
+  if (winner === "no") return 0;
+  return null;
+}
+
+/**
  * What selling everything would really pay right now (net of the 2%
  * fee + the price move from selling), or null when it cannot be quoted
  * (no account / market resolved or expired — quoteSwap throws then).

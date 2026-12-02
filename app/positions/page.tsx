@@ -11,7 +11,7 @@ import { catClass } from "../../lib/categoryStyle";
 import { CURATED_MARKETS, getMarket } from "../../lib/markets";
 import { EXPLORER_TX } from "../../lib/constants";
 import { minOutput, quoteSwap } from "../../lib/pm-amm-helpers";
-import { grossValue, netSellValue } from "../../lib/positionValue";
+import { grossValue, netSellValue, resolvedYesPct } from "../../lib/positionValue";
 import {
   fetchAllPositions,
   fetchMarketViews,
@@ -89,6 +89,11 @@ interface Row {
   endsAt: number;
   status: "live" | "ended" | "won" | "lost";
   winningBalance: number;
+  /** The row's winner when resolved (from the latched on-chain
+   * outcome), or null while unresolved (§32 — drives the final
+   * price label, so a resolved row never shows the new round's
+   * live price after a reload). */
+  winner: "yes" | "no" | null;
 }
 
 /** Positions-read state (§20 finding #1): the page must never show
@@ -358,6 +363,10 @@ export default function PositionsPage() {
         endsAt,
         status,
         winningBalance,
+        // §32 — the winner is stored on the row so the render can
+        // show the row's OWN final price (100% / 0%) instead of the
+        // live view of the current round or the 50% seed.
+        winner: resolved ? winner : null,
       });
     }
     // Claimable first, then live, then the rest.
@@ -718,7 +727,15 @@ export default function PositionsPage() {
             const roundSuffix = row.id.includes("#")
               ? ` · round #${row.id.split("#")[1]}`
               : "";
-            const price = row.view ? row.view.yesPct : m.seedPriceBps / 100;
+            // §32 — a RESOLVED row shows its OWN final price (100% when YES
+    // won, 0% when NO won), never the live price of the current round
+    // and never the 50% seed: after a reload the row's view is empty
+    // until the first poll lands, so the old fallback showed
+    // "(YES at 50%)" — the NEW round's price — for a row that had
+    // won at 100%. The winner comes from the latched on-chain outcome.
+    const finalPct = resolvedYesPct(row.winner);
+    const price =
+      finalPct !== null ? finalPct : row.view ? row.view.yesPct : m.seedPriceBps / 100;
             return (
               <section className="card" key={row.id}>
                 <span className={`tag ${catClass(m.category)}`}>{m.category}</span>

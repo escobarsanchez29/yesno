@@ -35,6 +35,12 @@ import {
   loadOrCreateBurner,
   resetBurner,
 } from "./burner";
+import {
+  BALANCE_PING_SUFFIX,
+  readBalancePing,
+  shouldAdoptPing,
+  writeBalancePing,
+} from "./balancePing";
 
 export type BurnerStatus = "loading" | "funding" | "ready" | "error";
 
@@ -50,14 +56,15 @@ interface BalCache {
   sol: number;
   at: number;
 }
-function readBalCache(storageKey: string): Balances | null {
+function readBalCacheEntry(storageKey: string): BalCache | null {
   try {
     if (typeof localStorage === "undefined") return null;
     const raw = localStorage.getItem(storageKey + BAL_CACHE_SUFFIX);
     if (!raw) return null;
     const c = JSON.parse(raw) as BalCache;
     if (!Number.isFinite(c.usdc) || !Number.isFinite(c.sol) || c.usdc < 0 || c.sol < 0) return null;
-    return { usdc: c.usdc, sol: c.sol };
+    if (!Number.isFinite(c.at)) return null;
+    return c;
   } catch {
     return null;
   }
@@ -140,6 +147,38 @@ class WalletStore {
   private fundPromise: Promise<void> | null = null;
   private listeners = new Set<() => void>();
   private snapshot: WalletSnapshot;
+  /**
+   * Unix ms when `this.balances` was last set (from a read, a cache
+   * adoption, or a ping adoption) — the clock the cross-tab ping
+   * compares against (§32).
+   */
+  private balancesAt = 0;
+
+  /** `storage` handler for the cross-tab balance ping (§32). Fires
+   * only in tabs OTHER than the one that wrote the ping. */
+  private onStorage = (e: StorageEvent) => {
+    if (e.key !== this.storageKey + BALANCE_PING_SUFFIX) return;
+    this.adoptPingIfNewer();
+  };
+
+  /**
+   * Adopt the cross-tab balance ping when it is newer than the
+   * balances this store holds and belongs to this wallet (§32).
+   * Returns true when the balances changed. Also refreshes the
+   * startup balance cache with the adopted (verified) value, so a
+   * fresh tab load sees it instead of a stale pre-trade number left
+   * by a lagging read.
+   */
+  private adoptPingIfNewer(): boolean {
+    const pubkey = this.keypair?.publicKey.toBase58() ?? "";
+    const ping = readBalancePing(this.storageKey);
+    if (!ping || !shouldAdoptPing(ping, this.balancesAt, pubkey)) return false;
+    this.balances = { usdc: ping.usdc, sol: ping.sol };
+    this.balancesAt = ping.at;
+    writeBalCache(this.storageKey, this.balances);
+    this.emit();
+    return true;
+  }
 
   constructor(
     private storageKey: string,
@@ -186,15 +225,23 @@ class WalletStore {
   ensureStarted() {
     if (this.started) return;
     this.started = true;
+    // §32 — cross-tab balance sync: a claim/buy in ANOTHER tab writes
+    // a verified balance ping; the `storage` event fires in this tab
+    // (never in the writer), so adopt it instantly instead of showing
+    // the pre-trade balance until the next visibility refresh.
+    if (typeof window !== "undefined") {
+      window.addEventListener("storage", this.onStorage);
+    }
     this.keypair = loadOrCreateBurner(this.storageKey);
     this.client = createBurnerClient(this.connection, this.keypair);
     // Show the CACHED balances immediately (§19 finding #5): a returning
     // visitor with a funded wallet is "ready" on first paint, and Buy is
     // enabled from the cache. The funding flow still runs in the
     // background to verify and top up.
-    const cached = readBalCache(this.storageKey);
-    if (cached && cached.usdc > 0 && cached.sol > 0) {
-      this.balances = cached;
+    const cachedEntry = readBalCacheEntry(this.storageKey);
+    if (cachedEntry && cachedEntry.usdc > 0 && cachedEntry.sol > 0) {
+      this.balances = { usdc: cachedEntry.usdc, sol: cachedEntry.sol };
+      this.balancesAt = cachedEntry.at;
       this.status = "ready";
     }
     this.emit();
@@ -239,8 +286,16 @@ class WalletStore {
             this.emit();
           }
         });
-        this.balances = next;
-        writeBalCache(this.storageKey, next);
+        // §32 — prefer a newer verified cross-tab ping over this read:
+        // the read may have hit a lagging RPC node and returned the
+        // pre-trade balance. When the ping is adopted, the balances
+        // are already set (and the cache refreshed) — don't overwrite
+        // them with our older read.
+        if (!this.adoptPingIfNewer()) {
+          this.balances = next;
+          this.balancesAt = Date.now();
+          writeBalCache(this.storageKey, next);
+        }
         this.error = null;
         this.status = "ready";
         this.drip = dres ?? null;
@@ -269,7 +324,43 @@ class WalletStore {
   /** Re-read balances (call after a trade) — every subscriber updates. */
   refresh = async (): Promise<Balances | null> => {
     if (!this.keypair) return null;
-    this.balances = await getBalances(this.connection, this.keypair.publicKey);
+    // §32 — adopt a newer verified ping BEFORE reading: another tab
+    // may have claimed while this tab was hidden, and the ping is
+    // already the verified post-trade balance — no RPC call needed.
+    this.adoptPingIfNewer();
+    let read: Balances;
+    try {
+      read = await getBalances(this.connection, this.keypair.publicKey);
+    } catch (e) {
+      // Read failed (e.g. RPC 429) — a newer verified ping from
+      // another tab is still better than throwing; otherwise preserve
+      // the old contract and let the caller handle the failure.
+      if (this.adoptPingIfNewer()) return this.balances;
+      throw e;
+    }
+    // §32 — a ping may have landed while the read was in flight (the
+    // storage event adopts it, setting balancesAt to the ping's time),
+    // and a lagging RPC node can return the PRE-trade balance. When a
+    // ping at least as new as our balances disagrees with the fresh
+    // read, trust the ping — it was verified by refreshExpecting in
+    // the other tab, while this read is a single unverified sample.
+    // (The `>=` matters: after a storage-event adoption balancesAt
+    // EQUALS the ping's time, and the read must not clobber it.)
+    const ping = readBalancePing(this.storageKey);
+    if (
+      ping &&
+      ping.pubkey === this.keypair.publicKey.toBase58() &&
+      ping.at >= this.balancesAt &&
+      (ping.usdc !== read.usdc || ping.sol !== read.sol)
+    ) {
+      this.balances = { usdc: ping.usdc, sol: ping.sol };
+      this.balancesAt = ping.at;
+      writeBalCache(this.storageKey, this.balances);
+      this.emit();
+      return this.balances;
+    }
+    this.balances = read;
+    this.balancesAt = Date.now();
     writeBalCache(this.storageKey, this.balances);
     this.emit();
     return this.balances;
@@ -323,7 +414,18 @@ class WalletStore {
     }
     if (last) {
       this.balances = last;
+      this.balancesAt = Date.now();
       writeBalCache(this.storageKey, last);
+      // §32 — this read is VERIFIED (it matched the expected
+      // post-trade balance within tolerance), so broadcast it as a
+      // cross-tab ping: other tabs adopt it instantly via the
+      // `storage` event instead of showing the pre-trade balance
+      // until their next refresh. Unverified reads (refresh/fund)
+      // must never write a ping — a lagging RPC node would broadcast
+      // a stale balance to every tab.
+      if (Math.abs(last.usdc - expectedUsdc) <= tol) {
+        writeBalancePing(this.storageKey, last, this.keypair.publicKey.toBase58());
+      }
       this.emit();
     }
     return last;
@@ -340,6 +442,7 @@ class WalletStore {
     this.keypair = importBurner(secret, this.storageKey);
     this.client = createBurnerClient(this.connection, this.keypair);
     this.balances = null;
+    this.balancesAt = 0;
     clearBalCache(this.storageKey);
     this.fundNotice = null;
     this.drip = null;
@@ -355,6 +458,7 @@ class WalletStore {
     this.keypair = loadOrCreateBurner(this.storageKey);
     this.client = createBurnerClient(this.connection, this.keypair);
     this.balances = null;
+    this.balancesAt = 0;
     clearBalCache(this.storageKey);
     this.fundNotice = null;
     this.drip = null;
