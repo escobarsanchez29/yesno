@@ -1,0 +1,693 @@
+/* YesNo design system — mobile-first, single narrow column.
+   Tokens are the single source of truth (see custom-skills/yesno-design-system):
+   YES green / NO red / one violet→blue gradient accent. Max 3 accent colours.
+   v2 (Nozi, 2 Dec 02:56): CALM palette — warm soft off-white paper, clean
+   white cards, slate text, thin warm borders; YES/NO softened (soft
+   emerald / soft rose) so they never shout or clash with cards, charts
+   and badges. Gradient accents only where it matters (hero, main CTA,
+   logo). Content is the star, not the background colour. */
+:root {
+  --ink: #0f172a;
+  --muted: #64748b;
+  --line: #e8e6e1;
+  --paper: #faf9f7;
+  --card: #ffffff;
+  --yes: #059669;
+  --yes-hover: #047857;
+  --yes-bg: #d1fae5;
+  --no: #e11d48;
+  --no-hover: #be123c;
+  --no-bg: #ffe4e6;
+  --accent: #2563eb;
+  --grad: linear-gradient(90deg, #7c3aed, #2563eb);
+  --radius: 18px;
+  --shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.05);
+  --shadow-lift: 0 2px 6px rgba(15, 23, 42, 0.07), 0 16px 32px rgba(15, 23, 42, 0.10);
+}
+
+* { box-sizing: border-box; }
+
+html, body { margin: 0; padding: 0; }
+
+/* Anchor jumps (hero CTA → #markets) must not land under the sticky
+   header (§17.5): reserve the header's height at the top of every scroll. */
+html { scroll-padding-top: 76px; }
+section[id], [id="markets"] { scroll-margin-top: 76px; }
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "cv11", "ss01"; /* Inter: single-story a, open digits */
+}
+
+/* Display type (Sora) for logo + big headings; body stays Inter. */
+h1, h2, .logo-word, .bigpct, .pct, .mini-pct {
+  font-family: var(--font-display), "Inter", -apple-system, sans-serif;
+}
+h1, h2, h3 { overflow-wrap: break-word; letter-spacing: -0.02em; }
+h2 { font-size: 21px; }
+button:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button { font-family: inherit; cursor: pointer; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.wrap { max-width: 640px; margin: 0 auto; padding: 0 16px 64px; position: relative; z-index: 1; }
+
+/* ---- §34 Part 2 — brand-mark silhouette watermark ----
+   Two large copies of the v3 duality tile (emerald/rose, no glyphs),
+   baked to 5% fill opacity inside the SVG itself, fixed to the
+   viewport so they sit behind the whole app (hero + every page).
+   Readability first: the marks are 5% opaque, .wrap paints above
+   them (position + z-index above), and every card is opaque white —
+   so text never sits on a tinted wash; the marks show in the page
+   margins, between sections, and behind the open hero. Worst-case
+   tint of the paper (#faf9f7 + 5% emerald) keeps ink contrast >13:1.
+   Background images never create scrollbars; the offsets are
+   negative on purpose so the marks bleed off the viewport edge. */
+body::before {
+  content: ""; position: fixed; inset: 0; z-index: 0; pointer-events: none;
+  background-image:
+    url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2048%2048%27%3E%3Cdefs%3E%3CclipPath%20id%3D%27t%27%3E%3Cpath%20d%3D%27M17%204%20H31%20Q44%204%2044%2017%20V31%20Q44%2044%2031%2044%20H17%20Q4%2044%204%2031%20V17%20Q4%204%2017%204%20Z%27%2F%3E%3C%2FclipPath%3E%3C%2Fdefs%3E%3Cg%20clip-path%3D%27url%28%2523t%29%27%3E%3Cpath%20d%3D%27M17%204%20H31%20Q44%204%2044%2017%20V31%20Q44%2044%2031%2044%20H17%20Q4%2044%204%2031%20V17%20Q4%204%2017%204%20Z%27%20fill%3D%27%2334d399%27%20fill-opacity%3D%270.05%27%2F%3E%3Cpath%20d%3D%27M27%204%20L44%204%20L44%2044%20L21%2044%20Z%27%20fill%3D%27%23fb7185%27%20fill-opacity%3D%270.05%27%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E"),
+    url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2048%2048%27%3E%3Cdefs%3E%3CclipPath%20id%3D%27t%27%3E%3Cpath%20d%3D%27M17%204%20H31%20Q44%204%2044%2017%20V31%20Q44%2044%2031%2044%20H17%20Q4%2044%204%2031%20V17%20Q4%204%2017%204%20Z%27%2F%3E%3C%2FclipPath%3E%3C%2Fdefs%3E%3Cg%20clip-path%3D%27url%28%2523t%29%27%20transform%3D%22rotate%28-14%2024%2024%29%22%3E%3Cpath%20d%3D%27M17%204%20H31%20Q44%204%2044%2017%20V31%20Q44%2044%2031%2044%20H17%20Q4%2044%204%2031%20V17%20Q4%204%2017%204%20Z%27%20fill%3D%27%2334d399%27%20fill-opacity%3D%270.05%27%2F%3E%3Cpath%20d%3D%27M27%204%20L44%204%20L44%2044%20L21%2044%20Z%27%20fill%3D%27%23fb7185%27%20fill-opacity%3D%270.05%27%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E");
+  background-repeat: no-repeat, no-repeat;
+  background-position: right -70px top 90px, left -90px bottom 8%;
+  background-size: 340px auto, 300px auto;
+}
+@media (max-width: 640px) {
+  body::before { background-size: 300px auto, 260px auto; background-position: right -90px top 70px, left -110px bottom 6%; }
+}
+
+/* ---- sticky header ---- */
+header.top {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: nowrap;
+  padding: 10px 0;
+  background: rgba(250, 249, 247, 0.92);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--line);
+}
+/* §35: the logo never shrinks — it is the left anchor of the one-row header. */
+a.logo-link { flex-shrink: 0; }
+.logo-brand { display: inline-flex; align-items: center; gap: 9px; }
+/* v3 mark (§34 Part 2): one soft CSS drop-shadow gives the flat tile
+   its lift — no shadow is baked into the SVG, so the favicon stays clean. */
+.logo-brand svg { filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.14)); }
+.logo-word { font-weight: 800; letter-spacing: -0.03em; color: var(--ink); line-height: 1; }
+/* Soft tints, not the saturated site tokens — the logo must read pastel /
+   calm like the rest of the page (§19); buttons keep the full tokens. */
+.logo-word .yes { color: #10b981; }
+.logo-word .no { color: #fb7185; }
+a.logo-link:hover { text-decoration: none; }
+.badge {
+  font-size: 12px; font-weight: 700; color: var(--muted);
+  border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px;
+  background: var(--card); white-space: nowrap;
+}
+/* Wallet pill in the sticky header: short address + live balance.
+   Glossy glass (v2): semi-transparent white over the calm paper,
+   backdrop blur, bright top-edge highlight, hover lift. */
+.wallet-pill {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 13px; font-weight: 600; color: var(--ink);
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 1px 3px rgba(15, 23, 42, 0.08);
+  border-radius: 999px; padding: 7px 12px; min-height: 36px;
+  white-space: nowrap;
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+.wallet-pill:hover { text-decoration: none; border-color: #d6d3cd; transform: translateY(-1px); }
+.wallet-pill strong { font-weight: 800; }
+.wallet-pill .dot { margin-right: 0; }
+
+/* Wallet popover (§19 finding #6): the header pill opens the WALLET, not
+   a page. Anchored under the pill, right-aligned, fits a 390px phone.
+   It is a sibling of the pill (never a child — the pill clips overflow
+   for its shine sweep). */
+/* §35: the wallet control never shrinks or wraps — it is the right
+   anchor of the one-row header (the pill is the ONLY wallet control
+   in the header; "Connect wallet" lives in the popover). */
+.wallet-wrap { position: relative; flex-shrink: 0; }
+.wallet-pop {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 30;
+  width: min(320px, calc(100vw - 32px));
+  background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+  box-shadow: var(--shadow-lift); padding: 14px 16px; text-align: left;
+  /* §35: the status line renders a raw RPC error message, which can
+     contain a 44-char pubkey token ("failed to get balance of account
+     <key>") — it overflowed the popover (scrollW 373 vs clientW 318)
+     and expanded the 390px viewport to ~429. Break any token. */
+  overflow-wrap: anywhere;
+}
+.wallet-pop p { margin: 8px 0; }
+.wallet-pop .mono { font-size: 12px; }
+/* §35: the full 44-char address is one unbroken string — without a
+   break rule it overflowed the 320px popover and expanded the 390px
+   layout viewport (390 → 417 with the popover open). Break anywhere. */
+.wallet-pop .mono { overflow-wrap: anywhere; word-break: break-all; }
+
+/* ---- hero ---- */
+.hero { padding: 20px 0 4px; }
+.hero h1 { font-size: 40px; line-height: 1.08; margin: 14px 0 10px; letter-spacing: -0.03em; font-weight: 800; }
+.grad-text {
+  background: var(--grad);
+  -webkit-background-clip: text; background-clip: text;
+  -webkit-text-fill-color: transparent; color: transparent;
+}
+.hero p { color: var(--muted); margin: 0 0 8px; font-size: 17px; }
+/* Glossy glass buttons (v2) — shared shine sweep: a white highlight bar
+   slides across on hover. Every button gets: semi-transparent gradient +
+   backdrop blur + bright top-edge highlight + hover lift + press scale.
+   Text stays white on a solid-enough gradient for full contrast.
+   Applied to the existing button classes — no markup change needed. */
+.btn-yes, .btn-no, .cta, .hero-cta, .chip, .wallet-pill { position: relative; overflow: hidden; }
+.btn-yes::after, .btn-no::after, .cta::after, .hero-cta::after, .chip::after, .wallet-pill::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(105deg, transparent 40%, rgba(255, 255, 255, 0.35) 50%, transparent 60%);
+  transform: translateX(-120%);
+  transition: transform 0.55s ease;
+  pointer-events: none;
+}
+.btn-yes:hover::after, .btn-no:hover::after, .cta:hover::after, .hero-cta:hover::after, .chip:hover::after, .wallet-pill:hover::after { transform: translateX(120%); }
+button:disabled::after, a[aria-disabled="true"]::after { display: none; }
+button:disabled { transform: none !important; }
+.hero-cta {
+  display: inline-block; margin-top: 10px; padding: 13px 22px; min-height: 48px;
+  border-radius: 999px; font-weight: 800; font-size: 16px; color: #fff;
+  background: var(--grad);
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 6px 18px rgba(124, 58, 237, 0.35);
+  transition: transform 0.18s ease, filter 0.18s ease, box-shadow 0.18s ease;
+}
+.hero-cta:hover { text-decoration: none; filter: brightness(1.07); transform: translateY(-1px); }
+.hero-cta:active { transform: scale(0.97); }
+
+/* ---- wallet card ---- */
+.card {
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 16px; margin: 16px 0;
+  box-shadow: var(--shadow);
+}
+.card h2 { margin: 0 0 4px; font-size: 21px; }
+.card p { margin: 4px 0; color: var(--muted); }
+.card p strong { color: var(--ink); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-all; }
+.small { font-size: 13px; color: var(--muted); }
+.error { color: var(--no); font-weight: 600; overflow-wrap: anywhere; }
+/* §35: the wallet error line renders a raw JS error message, which can
+   contain a long unbroken token (e.g. an RPC URL) — without a break
+   rule it stretched the home page to ~462px at 390px viewport. */
+/* Calm wallet/faucet note — amber, not red: the wallet is not broken,
+   the free faucet is just resting. (QA fix, 2 Dec 2026.) */
+.notice {
+  background: #fffbeb; border: 1px solid #fde68a; border-radius: 12px;
+  padding: 10px 14px; margin: 12px 0;
+}
+.notice p { color: #92400e; margin: 4px 0; }
+.notice p:last-child { margin-bottom: 0; }
+
+/* ---- market list ---- */
+.market {
+  display: block; background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 16px; margin: 12px 0; color: var(--ink);
+  box-shadow: var(--shadow);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+.market:hover { border-color: #d6d3cd; text-decoration: none; transform: translateY(-2px); box-shadow: var(--shadow-lift); }
+.market .tag, .tag {
+  display: inline-block; font-size: 12px; font-weight: 700;
+  border-radius: 999px; padding: 3px 10px; margin-bottom: 8px;
+}
+/* One colour per category (see lib/categoryStyle.ts). */
+.tag-crypto { background: #ede9fe; color: #5b21b6; }
+.tag-sports { background: #d1fae5; color: #065f46; }
+.tag-economy { background: #fef3c7; color: #92400e; }
+.tag-forex { background: #e0f2fe; color: #075985; }
+.tag-stocks { background: #ffe4e6; color: #9f1239; }
+.tag-tech { background: #e0e7ff; color: #3730a3; }
+.tag-demo { background: #f5f4f1; color: #475569; }
+.tag-fun { background: #fce7f3; color: #9d174d; }
+.market h3 { margin: 0 0 8px; font-size: 17px; line-height: 1.35; }
+.market .odds { display: flex; align-items: baseline; gap: 10px; margin: 4px 0; }
+.market .odds .pct { font-size: 32px; font-weight: 800; color: var(--yes); font-variant-numeric: tabular-nums; }
+.market .odds .lbl { color: var(--muted); font-size: 14px; }
+/* YES/NO split bar: green YES share on a light-red NO track. */
+.bar { height: 12px; border-radius: 999px; background: #ffe4e6; overflow: hidden; margin: 8px 0; }
+.bar > div { height: 100%; background: linear-gradient(90deg, #10b981, var(--yes)); border-radius: 999px; }
+.market .meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; flex-wrap: wrap; }
+.soon { opacity: 0.6; }
+/* Countdown as a chip, never bare text. */
+.count-chip {
+  display: inline-block; font-size: 13px; font-weight: 700; color: var(--ink);
+  background: #f5f4f1; border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px;
+  white-space: nowrap;
+  /* §36 P1 — fixed width, so the countdown text ticking every second
+     ("14m 9s left" vs "14m 10s left") never changes the chip's width
+     and never shifts the card/link under a tap. 12ch covers the
+     longest common form ("14m 59s left"); tabular-nums keeps the
+     digits themselves from jittering. */
+  font-variant-numeric: tabular-nums; min-width: 12ch; text-align: center;
+}
+
+/* ---- price flash (green up / red down, briefly) ---- */
+@keyframes flashUp { 0% { background: #d1fae5; } 100% { background: transparent; } }
+@keyframes flashDown { 0% { background: #ffe4e6; } 100% { background: transparent; } }
+.flash-up { animation: flashUp 0.9s ease-out; border-radius: 8px; }
+.flash-down { animation: flashDown 0.9s ease-out; border-radius: 8px; }
+
+/* ---- trade ---- */
+.bigpct { font-size: 64px; font-weight: 800; line-height: 1; color: var(--yes); font-variant-numeric: tabular-nums; }
+.bigpct small { font-size: 28px; }
+.yn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 16px 0; }
+/* Buy YES / Buy NO — glossy glass: soft emerald / soft rose gradients,
+   semi-transparent + backdrop blur, bright top highlight, hover lift. */
+.btn-yes, .btn-no {
+  border: 1px solid rgba(255, 255, 255, 0.5); border-radius: 999px; padding: 20px 12px;
+  font-size: 26px; font-weight: 800; color: #fff; min-height: 76px;
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 8px 20px rgba(15, 23, 42, 0.14);
+  transition: transform 0.18s ease, filter 0.18s ease, box-shadow 0.18s ease;
+}
+.btn-yes { background: linear-gradient(180deg, rgba(16, 185, 129, 0.94), rgba(5, 150, 105, 0.94)); }
+.btn-no { background: linear-gradient(180deg, rgba(251, 113, 133, 0.94), rgba(225, 29, 72, 0.94)); }
+/* Hover must be OBVIOUS in a still screenshot too (§19 finding #2,
+   §20 finding #7): the 0.55s shine sweep alone is invisible once it has
+   passed, and even brightness(1.16) + 2px read as "almost no change".
+   Now the hover swaps to a clearly DEEPER gradient (a real colour shift,
+   not a filter), lifts 3px, and grows a coloured shadow — unmistakable
+   even in a frozen frame, still glass. */
+.btn-yes:hover:not(:disabled) {
+  background: linear-gradient(180deg, #059669 0%, #047857 100%);
+  transform: translateY(-3px);
+  border-color: rgba(255, 255, 255, 0.9);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 12px 28px rgba(5, 150, 105, 0.45);
+}
+.btn-no:hover:not(:disabled) {
+  background: linear-gradient(180deg, #e11d48 0%, #be123c 100%);
+  transform: translateY(-3px);
+  border-color: rgba(255, 255, 255, 0.9);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 12px 28px rgba(225, 29, 72, 0.45);
+}
+.btn-yes:active, .btn-no:active { transform: scale(0.97); }
+.amount-row { display: flex; gap: 8px; margin: 12px 0; flex-wrap: wrap; }
+/* Chips (amounts, categories, Sell) — frosted glass over the calm paper. */
+.chip {
+  border: 1px solid rgba(255, 255, 255, 0.7); background: rgba(255, 255, 255, 0.66);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 1px 4px rgba(15, 23, 42, 0.06);
+  border-radius: 999px;
+  padding: 8px 14px; font-size: 15px; font-weight: 700; min-height: 44px;
+  transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+}
+.chip:hover { border-color: #d6d3cd; transform: translateY(-1px); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 4px 10px rgba(15, 23, 42, 0.10); }
+.chip:active { transform: scale(0.97); }
+.chip.on { background: linear-gradient(180deg, rgba(30, 41, 59, 0.96), rgba(15, 23, 42, 0.96)); color: #fff; border-color: rgba(255, 255, 255, 0.25); }
+/* Primary action — glossy ink glass. */
+.cta {
+  width: 100%; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 999px; padding: 16px;
+  font-size: 18px; font-weight: 800; color: #fff; margin-top: 8px;
+  background: linear-gradient(180deg, rgba(30, 41, 59, 0.96), rgba(15, 23, 42, 0.96));
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 6px 16px rgba(15, 23, 42, 0.18);
+  min-height: 52px; transition: filter 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+}
+.cta:hover:not(:disabled) { filter: brightness(1.12); transform: translateY(-2px); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 10px 22px rgba(15, 23, 42, 0.24); }
+.cta:active { transform: scale(0.98); }
+.cta.green { background: linear-gradient(180deg, rgba(16, 185, 129, 0.94), rgba(5, 150, 105, 0.94)); }
+.cta.red { background: linear-gradient(180deg, rgba(251, 113, 133, 0.94), rgba(225, 29, 72, 0.94)); }
+/* Same unmistakable hover as the Buy buttons (§20 finding #7): a real
+   colour shift to a deeper gradient, 3px lift, coloured shadow. */
+.cta.green:hover:not(:disabled) {
+  background: linear-gradient(180deg, #059669 0%, #047857 100%);
+  transform: translateY(-3px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 10px 22px rgba(5, 150, 105, 0.45);
+}
+.cta.red:hover:not(:disabled) {
+  background: linear-gradient(180deg, #e11d48 0%, #be123c 100%);
+  transform: translateY(-3px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 10px 22px rgba(225, 29, 72, 0.45);
+}
+.quote { background: #f5f4f1; border-radius: 12px; padding: 12px 14px; margin: 12px 0; font-size: 15px; }
+.quote div { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; }
+.quote div span:last-child { font-weight: 700; font-variant-numeric: tabular-nums; }
+.steps { counter-reset: s; padding-left: 0; list-style: none; }
+.steps li { counter-increment: s; padding: 6px 0 6px 36px; position: relative; }
+.steps li::before {
+  content: counter(s); position: absolute; left: 0; top: 6px;
+  width: 24px; height: 24px; border-radius: 50%; background: var(--grad); color: #fff;
+  font-size: 13px; font-weight: 700; text-align: center; line-height: 24px;
+}
+footer.foot { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); }
+.foot-brand { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.center { text-align: center; }
+.mt { margin-top: 16px; }
+
+/* Loading shimmer for prices while the chain is being read. */
+.skeleton {
+  display: inline-block; border-radius: 8px; min-width: 72px; min-height: 1em;
+  background: linear-gradient(90deg, #e8e6e1 25%, #f5f4f1 50%, #e8e6e1 75%);
+  background-size: 200% 100%; animation: shimmer 1.4s infinite linear;
+  vertical-align: middle;
+}
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+/* ---- header nav ---- */
+/* §35: nav labels never wrap mid-label ("My" / "positions" on two
+   lines was the visible defect) and the row never wraps — below the
+   640px breakpoint the links hide entirely and live in the wallet
+   popover instead (Positions + Settings links there). */
+.topnav { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; min-width: 0; }
+.topnav a { font-size: 15px; font-weight: 700; color: var(--ink); white-space: nowrap; }
+
+/* ---- payoff preview (F1) ---- */
+.payoff { font-size: 14px; color: var(--muted); margin: 2px 0 0; }
+.payoff::first-letter { text-transform: uppercase; }
+
+/* ---- category chips + discovery strips (F5) ---- */
+.chips { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0 4px; }
+.strip { margin: 16px 0 4px; }
+.strip h3 { margin: 0 0 4px; font-size: 16px; }
+/* Horizontal-scroll row on mobile: cards peek from the edge, swipeable. */
+.strip-row {
+  display: flex; gap: 10px; overflow-x: auto; padding: 4px 2px 10px;
+  scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+.mini {
+  display: block; background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; padding: 10px 14px; margin: 8px 0; color: var(--ink);
+  box-shadow: var(--shadow);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+.strip-row .mini { flex: 0 0 250px; margin: 0; scroll-snap-align: start; }
+.mini:hover { border-color: #d6d3cd; text-decoration: none; transform: translateY(-2px); box-shadow: var(--shadow-lift); }
+.mini-top { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.mini-q { font-weight: 600; font-size: 15px; line-height: 1.35; }
+.mini-pct { font-weight: 800; font-size: 18px; color: var(--yes); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mini-meta { font-size: 13px; color: var(--muted); }
+
+/* ---- "How this market is decided" box (F4) ---- */
+.decide .kv {
+  display: flex; justify-content: space-between; gap: 16px;
+  padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 15px;
+}
+.decide .kv:last-of-type { border-bottom: none; }
+.decide .kv span:first-child { color: var(--muted); flex-shrink: 0; }
+.decide .kv span:last-child { text-align: right; font-weight: 600; }
+
+/* ---- price history line (F2) ---- */
+.chart { display: block; margin: 8px 0 4px; width: 100%; height: auto; }
+
+/* ---- data freshness indicator (realtime) ---- */
+.fresh { font-size: 13px; color: var(--muted); margin: 4px 0; }
+.fresh-warn { color: var(--no); font-weight: 600; }
+.dot {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  margin-right: 6px; vertical-align: 1px;
+}
+.dot-live { background: var(--yes); }
+.dot-loading { background: #d97706; }
+.dot-stale { background: var(--no); }
+.linklike {
+  background: none; border: none; padding: 0; margin: 0;
+  color: var(--accent); font: inherit; font-weight: 700;
+  text-decoration: underline; cursor: pointer;
+}
+
+/* ---- market images (§21 item 6, 3D system §34 Part 2) ---- */
+/* One recognisable image per market, local files only. Same square crop,
+   rounded corners, thin category-colour ring (border-color set inline
+   from the category). Logos render on white; photos crop with cover.
+   The 3D system lives on the `.mimg-3d` STAGE (lib/MarketImage.tsx
+   wraps every image — and every fallback tile — in it), so all five
+   depth cues apply uniformly and no image can look flat next to a
+   treated one: (1) a slight static tilt in perspective, (2) a layered
+   drop shadow, (3) a category-colour ambient glow behind the tile,
+   (4) a diagonal top sheen, (5) a deeper tilt + lift on hover — also
+   when the parent card is hovered, so the whole card feels dimensional.
+   The glow colour comes from --mimg-ring (the category ring colour,
+   set inline by the component). */
+.mimg-3d {
+  position: relative; display: inline-block; flex-shrink: 0;
+  perspective: 600px; isolation: isolate;
+}
+/* Ambient glow: the category colour, blurred, behind the tile. */
+.mimg-3d::before {
+  content: ""; position: absolute; z-index: -1;
+  inset: 22% -8% -12% -8%; border-radius: 50%;
+  background: var(--mimg-ring, #64748b); opacity: 0.20; filter: blur(14px);
+}
+.mimg-3d .mimg {
+  transform: rotateY(-7deg) rotateX(4deg);
+  box-shadow: 0 10px 18px rgba(15, 23, 42, 0.20), 0 2px 6px rgba(15, 23, 42, 0.12);
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
+}
+/* Diagonal top sheen — the light cue, over the tile, clipped by the
+   same radius. pointer-events none so it never blocks the card link. */
+.mimg-sheen {
+  position: absolute; inset: 0; border-radius: 14px; pointer-events: none;
+  background: linear-gradient(115deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0.14) 28%, rgba(255, 255, 255, 0) 46%);
+}
+.mimg {
+  flex-shrink: 0;
+  object-fit: cover;
+  border-radius: 14px;
+  border: 2px solid var(--line);
+  background: #fff;
+  display: inline-block;
+}
+/* Hover: the tile straightens toward the viewer, lifts and grows its
+   shadow — on direct hover AND when the parent card/strip is hovered. */
+.mimg-3d:hover .mimg,
+.market:hover .mimg-3d .mimg,
+.live-card:hover .mimg-3d .mimg,
+.motd:hover .mimg-3d .mimg {
+  transform: rotateY(-2deg) rotateX(1deg) translateY(-2px) scale(1.03);
+  box-shadow: 0 16px 28px rgba(15, 23, 42, 0.26), 0 4px 10px rgba(15, 23, 42, 0.14);
+}
+.mimg-3d:hover::before,
+.market:hover .mimg-3d::before,
+.live-card:hover .mimg-3d::before,
+.motd:hover .mimg-3d::before { opacity: 0.30; }
+/* Wide wordmark with no icon mark (§22 finding #3): fit the whole logo
+   in the square tile instead of cropping it to a sliver. */
+.mimg-contain { object-fit: contain; padding: 6px; }
+.mimg-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 22px;
+  color: var(--ink);
+  background: var(--card);
+}
+.market-head { display: flex; gap: 12px; align-items: flex-start; }
+.market-head h3 { margin: 0 0 8px; font-size: 17px; line-height: 1.35; flex: 1; }
+
+/* ---- "To win" preview (§21 ADOPT #2) ---- */
+/* The one number a beginner actually reads: big, green, live as the
+   amount changes. The quote box below it keeps the full breakdown. */
+.towin {
+  margin: 12px 0 0;
+  font-size: 15px;
+  color: var(--muted);
+}
+.towin strong {
+  display: block;
+  font-size: 30px;
+  line-height: 1.1;
+  color: var(--yes);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- % pills on market cards (§21 ADOPT #1) ---- */
+/* One pill per outcome: it SHOWS the probability and OPENS the trade
+   with that side pre-selected. Cards keep one number system only (%);
+   the multiplier lives in the ticket. */
+.pills { display: flex; gap: 8px; margin: 10px 0 2px; }
+.pill-yes, .pill-no {
+  flex: 1;
+  border-radius: 999px;
+  padding: 9px 10px;
+  font-size: 15px;
+  font-weight: 800;
+  min-height: 44px;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  color: #fff;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 4px 12px rgba(15, 23, 42, 0.12);
+  transition: transform 0.18s ease, filter 0.18s ease, box-shadow 0.18s ease;
+}
+.pill-yes { background: linear-gradient(180deg, rgba(16, 185, 129, 0.94), rgba(5, 150, 105, 0.94)); }
+.pill-no { background: linear-gradient(180deg, rgba(251, 113, 133, 0.94), rgba(225, 29, 72, 0.94)); }
+.pill-yes:hover { background: linear-gradient(180deg, #059669 0%, #047857 100%); transform: translateY(-2px); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 8px 18px rgba(5, 150, 105, 0.4); }
+.pill-no:hover { background: linear-gradient(180deg, #e11d48 0%, #be123c 100%); transform: translateY(-2px); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 8px 18px rgba(225, 29, 72, 0.4); }
+.pill-yes:active, .pill-no:active { transform: scale(0.97); }
+
+/* ---- Live strip (§21 item 4) ---- */
+.live-dot {
+  display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+  background: #dc2626; margin-right: 6px; vertical-align: 1px;
+  animation: livePulse 1.6s ease-in-out infinite;
+}
+@keyframes livePulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.live-card {
+  display: block; background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; padding: 12px 14px; color: var(--ink);
+  box-shadow: var(--shadow);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+.live-card:hover { border-color: #d6d3cd; text-decoration: none; transform: translateY(-2px); box-shadow: var(--shadow-lift); }
+.strip-row .live-card { flex: 0 0 250px; margin: 0; scroll-snap-align: start; }
+.live-card .live-top { display: flex; gap: 10px; align-items: flex-start; }
+.live-card .live-q { font-weight: 600; font-size: 15px; line-height: 1.35; flex: 1; }
+.live-card .live-pct { font-weight: 800; font-size: 20px; color: var(--yes); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.live-card .live-meta { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin-top: 8px; font-size: 13px; color: var(--muted); }
+
+/* ---- Market of the day (§21 ADAPT #11) ---- */
+.motd { border: 2px solid #e8e6e1; }
+.motd-badge {
+  display: inline-block; font-size: 12px; font-weight: 800; letter-spacing: 0.04em;
+  text-transform: uppercase; color: #fff; background: var(--grad);
+  border-radius: 999px; padding: 4px 10px; margin-bottom: 8px;
+}
+.spark { display: block; margin: 8px 0 4px; width: 100%; height: auto; }
+
+/* ---- category chips: horizontal scroll on phones (§21 ADAPT #13) ---- */
+/* All six categories stay reachable, but the row must fit a 390px phone
+   cleanly: one scrollable row, no wrapping, active chip unmistakable. */
+.chips-scroll {
+  display: flex; gap: 8px; margin: 12px 0 4px;
+  overflow-x: auto; flex-wrap: nowrap;
+  padding: 4px 2px 8px; scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+}
+.chips-scroll .chip { flex-shrink: 0; }
+
+/* ---- "Your picks" slip (§21 ADAPT #14) ---- */
+/* A running list of YOUR picks with summed stakes — NOT a parlay, no
+   combined odds. Each row links to its market. Hidden when empty. */
+.picks-row {
+  display: flex; justify-content: space-between; gap: 12px; align-items: baseline;
+  padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 15px;
+}
+.picks-row:last-of-type { border-bottom: none; }
+.picks-row a { color: var(--ink); font-weight: 600; }
+.picks-row .picks-val { white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+/* ---- sticky bottom trade bar, mobile only (§21 ADAPT #7) ---- */
+/* The ticket pinned at the bottom on phones: price + Buy YES / Buy NO.
+   Tapping a side selects it and scrolls to the ticket — it never buys
+   by itself (a one-tap trade with no amount choice would be an
+   accident waiting to happen). Hidden on desktop and on ended markets. */
+.trade-bar {
+  display: none;
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 25;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border-top: 1px solid var(--line);
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+}
+.trade-bar-inner { max-width: 640px; margin: 0 auto; display: flex; gap: 10px; align-items: center; }
+.trade-bar-price { font-weight: 800; font-size: 15px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.trade-bar .pill-yes, .trade-bar .pill-no { padding: 10px; }
+.trade-bar-spacer { display: none; height: 76px; }
+@media (max-width: 640px) {
+  .trade-bar { display: block; }
+  .trade-bar-spacer { display: block; }
+}
+
+/* ---- chart range feedback (§21 item 0) ---- */
+/* Every timeframe button must produce a VISIBLE effect: the label below
+   it always changes (range + point count), and a range with too few
+   points shows an honest empty state instead of a flat line. */
+.range-note { font-size: 13px; color: var(--muted); margin: 8px 0 0; }
+.range-note strong { color: var(--ink); }
+
+/* ---- §34 controls: manual amount, discovery, settings, activity ---- */
+/* Glossy glass inputs (design system): the same glass treatment as the
+   buttons — soft white, thin bright border, top gloss, 44px touch
+   target, readable at 390px, never overflowing the card. */
+.text-input {
+  font: inherit; font-size: 16px; font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.95), rgba(250, 249, 247, 0.95));
+  border: 1px solid #d6d3cd; border-radius: 999px; min-height: 44px;
+  padding: 10px 16px; width: 100%; max-width: 220px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+.text-input:focus { outline: 3px solid var(--accent); outline-offset: 2px; border-color: var(--accent); }
+.text-input[aria-invalid="true"] { border-color: var(--no); }
+.input-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+.amount-input { max-width: 160px; font-weight: 700; }
+.discovery-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 12px 0 4px; }
+.discovery-search { flex: 1 1 200px; max-width: none; }
+.sort-label { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.sort-select {
+  font: inherit; font-size: 15px; color: var(--ink); background: var(--card);
+  border: 1px solid #d6d3cd; border-radius: 999px; min-height: 44px; padding: 8px 12px;
+}
+/* Favourite star: ink glyph (in-system); the saved state uses the YES
+   soft background + border, the same tokens as the YES pills. */
+.star-btn {
+  flex-shrink: 0; width: 44px; height: 44px; min-height: 44px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--card);
+  color: var(--ink); font-size: 22px; line-height: 1; padding: 0;
+}
+.star-btn[aria-pressed="true"] { background: var(--yes-bg); border-color: var(--yes); }
+.activity-row { display: flex; flex-direction: column; gap: 2px; padding: 10px 0; border-top: 1px solid var(--line); }
+.activity-row:first-of-type { border-top: none; }
+.toggle-row { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--ink); }
+.toggle-row input[type="checkbox"] { width: 22px; height: 22px; accent-color: var(--yes); }
+
+/* Small screens: keep the hero and the big % readable, never clipped. */
+@media (max-width: 380px) {
+  .hero h1 { font-size: 34px; }
+  .bigpct { font-size: 54px; }
+  .btn-yes, .btn-no { font-size: 23px; min-height: 72px; }
+  body { font-size: 15px; }
+  .strip-row .mini { flex-basis: 230px; }
+  .strip-row .live-card { flex-basis: 230px; }
+}
+
+/* §35: below 640px the header keeps logo + wallet pill only. The old
+   380px breakpoint was the bug itself — at 390px the nav links were
+   still visible, so logo + two links + Connect button + pill (about
+   620px of content in a 358px column) overflowed and wrapped. */
+@media (max-width: 640px) {
+  /* Direct children ONLY — the wallet popover lives inside .topnav too,
+     and its "My positions → / Settings →" links must stay visible. The
+     old `.topnav a` selector hid those as well (only noticeable now
+     that the popover carries both links). */
+  .topnav > a { display: none; } /* Positions + Settings live in the wallet popover at this width */
+}
+
+/* Wider screens: hero goes bigger, column stays narrow. */
+@media (min-width: 640px) {
+  .hero h1 { font-size: 48px; }
+}
+
+/* Motion-sensitive users: no shine sweeps, no lifts, no shimmer (v2).
+   The 3D image tilt also freezes at its static angle — no hover tilt. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .btn-yes::after, .btn-no::after, .cta::after, .hero-cta::after, .chip::after, .wallet-pill::after { display: none; }
+  .mimg-3d:hover .mimg,
+  .market:hover .mimg-3d .mimg,
+  .live-card:hover .mimg-3d .mimg,
+  .motd:hover .mimg-3d .mimg { transform: rotateY(-7deg) rotateX(4deg); }
+}
