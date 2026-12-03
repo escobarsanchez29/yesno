@@ -13,7 +13,7 @@
 // (the header's "Connect wallet" button sets it).
 "use client";
 
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore, useCallback } from "react";
 import { ConnectionProvider, WalletProvider, useWallet } from "@solana/wallet-adapter-react";
 import { WalletModalProvider, useWalletModal } from "@solana/wallet-adapter-react-ui";
 import { PhantomWalletAdapter } from "@solana/wallet-adapter-phantom";
@@ -24,7 +24,10 @@ import {
   consumeConnectRequest,
   getExternalSnapshot,
   getExternalServerSnapshot,
+  getLastSelectedWalletName,
+  noteSelectedWallet,
   registerAdapter,
+  setConnectError,
   setExternalConnecting,
   subscribeExternal,
 } from "./externalWallet";
@@ -40,6 +43,13 @@ function Sync() {
   useEffect(() => {
     setExternalConnecting(connecting);
   }, [connecting]);
+
+  // Track which wallet the modal last selected, so the bridge's
+  // onError handler can name it (§36 P1 — onError gets only the
+  // error, not the wallet).
+  useEffect(() => {
+    noteSelectedWallet(wallet?.adapter.name ?? null);
+  }, [wallet]);
 
   // Register (or clear) the adapter api whenever the wallet changes.
   useEffect(() => {
@@ -73,9 +83,32 @@ export default function WalletAdapterBridge() {
     () => [new PhantomWalletAdapter(), new SolflareWalletAdapter()],
     [],
   );
+  // §36 P1 — connect failures used to vanish silently. The adapter
+  // modal closes the instant a wallet is picked (handleWalletClick
+  // calls select() then closes, before connect runs), and a failed
+  // connect only reaches this onError — previously the default, which
+  // just logs to the console. Picking Phantom with no extension
+  // installed throws WalletNotReadyError here and the user saw
+  // nothing. Now the failure is recorded in the shared store, and the
+  // header popover (still open behind the modal) shows it with
+  // install guidance. Solflare already surfaces its own install
+  // interstitial when missing; this path covers every wallet the
+  // same way, so Phantom matches it.
+  const onError = useCallback((err: unknown) => {
+    const name =
+      getLastSelectedWalletName() ??
+      (err instanceof Error && /phantom/i.test(err.message) ? "Phantom" : null) ??
+      "Wallet";
+    const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+    // "Not ready" is the adapter's signal for "no extension installed"
+    // (PhantomWalletAdapter.connect throws WalletNotReadyError when
+    // window.phantom is absent); anything else is a plain failure.
+    const notInstalled = /not\s?ready|not installed|not detected/i.test(msg);
+    setConnectError(name, notInstalled);
+  }, []);
   return (
     <ConnectionProvider endpoint={RPC_URL}>
-      <WalletProvider wallets={wallets} autoConnect>
+      <WalletProvider wallets={wallets} autoConnect onError={onError}>
         <WalletModalProvider>
           <Sync />
         </WalletModalProvider>

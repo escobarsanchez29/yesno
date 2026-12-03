@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { PublicKey } from "@solana/web3.js";
@@ -9,6 +9,11 @@ import { useSettings } from "../lib/settings";
 import { useFavorites } from "../lib/favorites";
 import {
   filterMarkets,
+  loadSort,
+  matchesQuery,
+  preLoadResolved,
+  saveSort,
+  selectDailyMarket,
   sortMarkets,
   type MarketInfo,
   type SortKey,
@@ -19,6 +24,7 @@ import { MarketImage } from "../lib/MarketImage";
 import { Sparkline } from "../lib/Sparkline";
 import { catClass } from "../lib/categoryStyle";
 import { useFlash } from "../lib/useFlash";
+import { CountdownChip } from "../lib/CountdownChip";
 import { CURATED_MARKETS, getMarket, type CuratedMarket } from "../lib/markets";
 import {
   fetchAllPositions,
@@ -45,6 +51,7 @@ import {
 } from "../lib/frozenValues";
 import {
   effectiveOutcome,
+  getLatchedWinner,
   recordResolved,
 } from "../lib/resolvedLatch";
 import { useSeqGuard } from "../lib/useSeqGuard";
@@ -97,17 +104,12 @@ function MarketCard({
   const cardOutcome = m.pda
     ? effectiveOutcome(v?.state.resolved ?? false, v?.state.winner ?? null, m.pda)
     : { resolved: false, winner: null };
-  // §26 — the countdown ticks every second from the fixed end time
-  // (useNow), not only when the 15s poll lands: after returning to a
+  // §26 — the countdown ticks every second from the fixed end time,
+  // not only when the 15s poll lands: after returning to a
   // backgrounded tab it kept showing the old "8m 21s left" until the
-  // next poll finished, which looked frozen.
-  const now = useNow();
-  const ends =
-    m.endsAt > 0
-      ? timeLeft(Math.max(m.endsAt - now / 1000, 0))
-      : v
-        ? timeLeft(v.state.secondsLeft)
-        : "Coming soon";
+  // next poll finished, which looked frozen. §36 P1 — the tick lives
+  // in <CountdownChip> (lib/CountdownChip.tsx), not in this card: the
+  // card itself must not re-render every second.
   const payoff = cardOutcome.resolved ? null : payoffPreview(v);
   // Loading state is a skeleton shimmer — never a misleading placeholder
   // price (a seed 50% shown as if it were the live price).
@@ -204,7 +206,10 @@ function MarketCard({
         </div>
       )}
       <div className="meta">
-        <span className="count-chip">{ends}</span>
+        <CountdownChip
+          endsAt={m.endsAt}
+          fallback={v ? timeLeft(v.state.secondsLeft) : "Coming soon"}
+        />
         <span>{cardOutcome.resolved ? `Ended: ${cardOutcome.winner?.toUpperCase()} won` : "Trade now →"}</span>
       </div>
     </>
@@ -234,8 +239,11 @@ function MarketCard({
   );
 }
 
-/** Compact row for the discovery strips (ending soon / most active / new). */
-function MiniCard({
+/** Compact row for the discovery strips (ending soon / most active / new).
+ * §36 P1 — memoised: Home re-renders every second on its 1s clock, but
+ * this card's props only change on the 15s poll, so the <Link> is never
+ * re-rendered by the tick; the countdown tick lives in <CountdownChip>. */
+const MiniCard = memo(function MiniCard({
   m,
   v,
   loading,
@@ -246,14 +254,6 @@ function MiniCard({
 }) {
   const pct = v ? v.yesPct : m.seedPriceBps / 100;
   const flash = useFlash(pct);
-  // §26 — tick every second from the fixed end time (see MarketCard).
-  const now = useNow();
-  const ends =
-    m.endsAt > 0
-      ? timeLeft(Math.max(m.endsAt - now / 1000, 0))
-      : v
-        ? timeLeft(v.state.secondsLeft)
-        : "Coming soon";
   const showSkeleton = loading && !v;
   return (
     <Link className="mini" href={`/market/${m.id}`}>
@@ -268,15 +268,25 @@ function MiniCard({
         )}
       </span>
       <span className="mini-meta">
-        {m.category} · {ends}
+        {m.category} ·{" "}
+        <CountdownChip
+          endsAt={m.endsAt}
+          fallback={v ? timeLeft(v.state.secondsLeft) : "Coming soon"}
+        />
       </span>
     </Link>
   );
-}
+});
 
 /** Live-strip card: image + LIVE dot + live countdown, ticking with the
- * 15s poll (§21 item 4). One card per live-now market. */
-function LiveCard({
+ * 15s poll (§21 item 4). One card per live-now market.
+ * §36 P1 — memoised + the countdown tick isolated in <CountdownChip>:
+ * this is the link the click-test found nearly unclickable. Home's 1s
+ * clock used to re-render this whole <Link> every second (useNow in
+ * the card) while the countdown text inside it changed width, shifting
+ * the card under the finger. Now the card re-renders only when its
+ * props change (the 15s poll), and only the chip's text node ticks. */
+const LiveCard = memo(function LiveCard({
   m,
   v,
   loading,
@@ -295,15 +305,7 @@ function LiveCard({
   // countdown is unknown. Fall back to the curated end time when the
   // market has one (daily / ending-soon); the round's static endsAt is 0
   // on purpose, so no view + no endsAt means "Loading…", not "Ended".
-  // §26 — the countdown ticks every second from the fixed end time
-  // (useNow), not only when the 15s poll lands.
-  const now = useNow();
-  const secondsLeft: number | null =
-    endsAt
-      ? Math.max(endsAt - now / 1000, 0)
-      : m.endsAt > 0
-        ? Math.max(m.endsAt - now / 1000, 0)
-        : (v?.state.secondsLeft ?? null);
+  const endsAtSec = endsAt ?? (m.endsAt > 0 ? m.endsAt : 0);
   const showSkeleton = loading && !v;
   return (
     <Link className="live-card" href={`/market/${m.id}`}>
@@ -323,13 +325,18 @@ function LiveCard({
           <span className="live-dot" aria-hidden="true" />
           {label}
         </span>
-        <span className="count-chip">
-          {showSkeleton || secondsLeft === null ? "Loading…" : timeLeft(secondsLeft)}
-        </span>
+        {showSkeleton ? (
+          <span className="count-chip">Loading…</span>
+        ) : (
+          <CountdownChip
+            endsAt={endsAtSec}
+            fallback={v ? timeLeft(v.state.secondsLeft) : "Loading…"}
+          />
+        )}
       </span>
     </Link>
   );
-}
+});
 
 /** Market of the day (§21 ADAPT #11): one static hero card, never a
  * rotating carousel — the daily market, with a mini price sparkline. */
@@ -344,14 +351,8 @@ function MarketOfTheDay({
 }) {
   const pct = v ? v.yesPct : m.seedPriceBps / 100;
   const flash = useFlash(pct);
-  // §26 — tick every second from the fixed end time (see MarketCard).
-  const now = useNow();
-  const ends =
-    m.endsAt > 0
-      ? timeLeft(Math.max(m.endsAt - now / 1000, 0))
-      : v
-        ? timeLeft(v.state.secondsLeft)
-        : "Coming soon";
+  // §26 — tick every second from the fixed end time. §36 P1 — the tick
+  // lives in <CountdownChip>, not in this card (see MarketCard).
   const payoff = payoffPreview(v);
   // History recorded while browsing (home poll records every market) —
   // the sparkline is empty until a few points exist, and says so.
@@ -391,7 +392,10 @@ function MarketOfTheDay({
       )}
       {payoff && <p className="payoff">{payoff}</p>}
       <p className="small" style={{ marginTop: 8 }}>
-        <span className="count-chip">{ends}</span>{" "}
+        <CountdownChip
+          endsAt={m.endsAt}
+          fallback={v ? timeLeft(v.state.secondsLeft) : "Coming soon"}
+        />{" "}
         <Link href={`/market/${m.id}`}>Trade now →</Link>
       </p>
     </section>
@@ -404,7 +408,13 @@ export default function Home() {
   const { favorites, isFavorite, toggle: toggleFavorite } = useFavorites();
   // §34 — discovery state: live search text, sort order, favourites-only.
   const [query, setQuery] = useState("");
-  const [sort, setSort] = useState<SortKey>("ending");
+  // §36 P1 — the sort choice persists in localStorage (lib/marketDiscovery
+  // loadSort/saveSort, same pattern as settings/favorites) instead of
+  // resetting to "Ending soon" on every reload.
+  const [sort, setSort] = useState<SortKey>(() => loadSort());
+  useEffect(() => {
+    saveSort(sort);
+  }, [sort]);
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const { refresh, publicKey } = wallet;
   const { round, history } = useBtcRound();
@@ -601,9 +611,15 @@ export default function Home() {
       const { resolved } = effectiveOutcome(v.state.resolved, v.state.winner, m.pda ?? "");
       return { secondsLeft: v.state.secondsLeft, resolved, pool: v.state.x + v.state.y };
     }
+    // §36 P1 — hide-resolved BEFORE the first live read (the rule
+    // lives in lib/marketDiscovery.preLoadResolved, pure + tested).
     return {
       secondsLeft: Math.max(m.endsAt - Date.now() / 1000, 0),
-      resolved: false,
+      resolved: preLoadResolved(
+        m,
+        m.pda ? getLatchedWinner(m.pda) !== null : false,
+        Date.now(),
+      ),
       pool: m.seedUsdc * 1_000_000,
     };
   };
@@ -615,9 +631,21 @@ export default function Home() {
       const s = stateOf(m);
       out[m.id] = { pool: s.pool, secondsLeft: s.secondsLeft, resolved: s.resolved };
     }
+    // §36 P1 — the live round's info: the static round entry has
+    // endsAt 0, so stateOf gives it 0s left (it would sort last and
+    // never be findable by time). When a round is live, its real end
+    // time and pool come from the Worker + the live view.
+    if (round) {
+      const v = views[ROUND_ID];
+      out[ROUND_ID] = {
+        pool: v ? v.state.x + v.state.y : (getMarket(ROUND_ID)?.seedUsdc ?? 20) * 1_000_000,
+        secondsLeft: Math.max(round.endsAt - Date.now() / 1000, 0),
+        resolved: v?.state.resolved ?? false,
+      };
+    }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [views]);
+  }, [views, round?.pda]);
 
   // The category filter (fixed 2 Dec 2026 — Nozi's bug report): the filter
   // used to change only the list far below the strips, so tapping a chip
@@ -625,20 +653,43 @@ export default function Home() {
   // drives the pool total, the strips AND the list, so a tap changes
   // everything on screen at once. The BTC round never appears in the
   // list — it lives in the Live strip only.
+  // The static round entry — the live round's pda/endsAt come from the
+  // Worker, and the entry is excluded from the feed list (Live strip
+  // only). Defined here, before `filtered`, because the filter memo
+  // below reads it.
+  const roundMarket = getMarket(ROUND_ID) ?? null;
+  // §36 P1 — rounds are searchable: when the query matches the live
+  // round's question ("Will Bitcoin be UP or DOWN in the next 15
+  // minutes?"), the round joins the feed as a real, tradable card
+  // (live pda + end time from the Worker, so the card links to the
+  // round page instead of showing "not on-chain yet"). With no query
+  // the round stays out of the list, as before.
+  const roundSearchMarket = useMemo(() => {
+    if (!query.trim() || !round || !roundMarket) return null;
+    if (!matchesQuery(roundMarket, query)) return null;
+    return { ...roundMarket, pda: round.pda, endsAt: round.endsAt, marketId: round.marketId };
+  }, [query, round, roundMarket]);
+
   // §34 — category + favourites + hide-resolved + search compose into
   // this ONE list (lib/marketDiscovery.ts); the sort below orders the
   // list itself, while the strips keep their own orderings.
   const filtered = useMemo(
     () =>
-      filterMarkets(CURATED_MARKETS.filter((m) => m.id !== ROUND_ID), {
-        category: cat,
-        favoritesOnly,
-        favorites,
-        hideResolved: settings.hideResolved,
-        query,
-        info,
-      }),
-    [cat, favoritesOnly, favorites, settings.hideResolved, query, info],
+      filterMarkets(
+        [
+          ...CURATED_MARKETS.filter((m) => m.id !== ROUND_ID),
+          ...(roundSearchMarket ? [roundSearchMarket] : []),
+        ],
+        {
+          category: cat,
+          favoritesOnly,
+          favorites,
+          hideResolved: settings.hideResolved,
+          query,
+          info,
+        },
+      ),
+    [cat, favoritesOnly, favorites, settings.hideResolved, query, info, roundSearchMarket],
   );
 
   // §34 — the list order: Ending soon (least time left), Most active
@@ -698,14 +749,42 @@ export default function Home() {
   // first. The BTC round (if one is running), the daily market, the
   // lightning market (while live), then the soonest-ending markets.
   // The countdowns tick with the 15s poll (views re-render each tick).
-  const roundMarket = getMarket(ROUND_ID) ?? null;
   const roundLive = roundMarket && round && round.endsAt * 1000 > Date.now();
+  // §36 — the round just ended but the next one is not published yet:
+  // keep a "Next round starting soon" placeholder card in the strip
+  // instead of letting the round item vanish entirely with no
+  // replacement. The window is one round length + margin: the cron
+  // normally publishes the next round within ~2 minutes of the close,
+  // so a placeholder older than that means the Worker/cron is down,
+  // not that a round is imminent — and the strip must not promise a
+  // round that is not coming. `nowTick` (1s clock) flips it within a
+  // second of the close.
+  const roundEndedRecently =
+    round !== null
+      ? round.endsAt > 0 &&
+        nowTick / 1000 > round.endsAt &&
+        nowTick / 1000 - round.endsAt < 20 * 60
+      : history.length > 0 &&
+        history[0].endsAt > 0 &&
+        nowTick / 1000 > history[0].endsAt &&
+        nowTick / 1000 - history[0].endsAt < 20 * 60;
+  const showRoundPlaceholder =
+    roundMarket !== null && !roundLive && roundEndedRecently;
+  // §36 P1 — "Market of the day" rotates (lib/marketDiscovery
+  // selectDailyMarket): one live Crypto market per local day, never an
+  // expired one. The old code hardcoded btc-daily-61000, which ended
+  // 2 Dec and kept showing as "today's" on 3 Dec.
+  const daily = useMemo(() => {
+    const resolvedIds = new Set(
+      CURATED_MARKETS.filter((m) => info[m.id]?.resolved).map((m) => m.id),
+    );
+    return selectDailyMarket(CURATED_MARKETS, Date.now(), resolvedIds);
+  }, [info]);
   const liveItems = useMemo(() => {
     const items: { m: CuratedMarket; label: string; endsAt?: number }[] = [];
     if (roundLive && roundMarket) {
       items.push({ m: roundMarket, label: "BTC 15-min round", endsAt: round?.endsAt });
     }
-    const daily = CURATED_MARKETS.find((m) => m.id === "btc-daily-61000");
     if (daily && isLive(daily)) items.push({ m: daily, label: "Daily market" });
     const lightning = CURATED_MARKETS.find((m) => m.id === "demo-2plus2");
     if (lightning && isLive(lightning)) items.push({ m: lightning, label: "Lightning · 10 min" });
@@ -714,7 +793,7 @@ export default function Home() {
     }
     return items.slice(0, 6);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filtered, views, roundLive]);
+  }, [filtered, views, roundLive, daily]);
 
   // §22 finding #4: when the round card is prepended to the strip (the
   // Worker answer arrives after first paint), the browser keeps the
@@ -725,7 +804,7 @@ export default function Home() {
   const firstLiveId = liveItems[0]?.m.id;
   useEffect(() => {
     stripRef.current?.scrollTo({ left: 0 });
-  }, [firstLiveId]);
+  }, [firstLiveId, showRoundPlaceholder]);
 
   // "Your picks" slip (§21 ADAPT #14): what the user's positions are
   // WORTH, from the same definition /positions uses
@@ -877,14 +956,19 @@ export default function Home() {
   // present, so a payout is never shown under a frozen-value label.
   const picksHasEnded = useMemo(() => pickRows.some((r) => r.ended), [pickRows]);
   const picksHasResolved = useMemo(() => pickRows.some((r) => r.resolved), [pickRows]);
+  // §36 P1 — a pick whose price has not been read yet has gross null,
+  // and the total used to sum it as 0 — the slip read "Worth now:
+  // about 0.0 coins" while prices loaded. A missing price is a
+  // loading state, never a 0.0 value.
+  const picksValuePending = useMemo(() => pickRows.some((r) => r.gross === null), [pickRows]);
   const picksNetTotal = useMemo(
     () => pickRows.reduce((s, r) => s + (r.net ?? 0), 0),
     [pickRows],
   );
   const picksHasLiveNet = pickRows.some((r) => r.net !== null);
 
-  // F7 — featured: today's daily crypto market + the 10-minute lightning demo.
-  const daily = CURATED_MARKETS.find((m) => m.id === "btc-daily-61000") ?? null;
+  // F7 — featured: today's daily crypto market (rotating, §36 P1 — see
+  // `daily` above) + the 10-minute lightning demo.
   const lightning = CURATED_MARKETS.find((m) => m.id === "demo-2plus2") ?? null;
 
   return (
@@ -959,7 +1043,9 @@ export default function Home() {
             );
           })}
           <p className="small" style={{ marginTop: 8 }}>
-            {picksHasEnded || picksHasResolved ? (
+            {picksValuePending ? (
+              <>Reading the latest prices…</>
+            ) : picksHasEnded || picksHasResolved ? (
               <>
                 Value now: <strong>about {picksTotal.toFixed(1)} coins</strong>{" "}
                 {picksHasResolved && picksHasEnded ? (
@@ -997,17 +1083,46 @@ export default function Home() {
         </section>
       )}
 
-      {liveItems.length > 0 && (
+      {(liveItems.length > 0 || showRoundPlaceholder) && (
         <section>
           <h2 style={{ margin: "24px 0 0" }}>
             <span className="live-dot" aria-hidden="true" />
             Live now
           </h2>
           <p className="small" style={{ marginTop: 0 }}>
-            Trading right now — ending soonest first. Prices update every 15
-            seconds.
+            {showRoundPlaceholder && liveItems.length === 0 ? (
+              <>
+                The last round just ended — the next one starts in a
+                moment.
+              </>
+            ) : (
+              <>
+                Trading right now — ending soonest first. Prices update
+                every 15 seconds.
+              </>
+            )}
           </p>
           <div className="strip-row" ref={stripRef}>
+            {/* §36 — placeholder while the next round is being
+                created: the round item must not vanish with no
+                replacement when a round ends. Same card shape as a
+                live round, no fake price — it links to the round
+                page, which shows the last round's result. */}
+            {showRoundPlaceholder && roundMarket && (
+              <Link className="live-card" href={`/market/${ROUND_ID}`}>
+                <span className="live-top">
+                  <MarketImage market={roundMarket} size={44} />
+                  <span className="live-q">{roundMarket.question}</span>
+                </span>
+                <span className="live-meta">
+                  <span>
+                    <span className="live-dot" aria-hidden="true" />
+                    BTC 15-min round
+                  </span>
+                  <span className="count-chip">Next round starting soon</span>
+                </span>
+              </Link>
+            )}
             {liveItems.map((it) => (
               <LiveCard
                 key={it.m.id}

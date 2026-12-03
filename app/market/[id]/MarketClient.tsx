@@ -33,7 +33,8 @@ import {
   type PricePoint,
 } from "../../../lib/priceHistory";
 import { cachedState, loadView, saveView } from "../../../lib/marketViewCache";
-import { useBtcRound, selectLastRound } from "../../../lib/useBtcRound";
+import { useBtcRound, selectLastRound, type BtcRound } from "../../../lib/useBtcRound";
+import { deriveRoundExpiry, type RoundExpiryStatus } from "../../../lib/roundExpired";
 import { tradeLanded } from "../../../lib/tradeOutcome";
 import {
   effectiveOutcome,
@@ -119,6 +120,62 @@ function PriceChart({ points, current }: { points: PricePoint[]; current: number
   );
 }
 
+/**
+ * §29 — the round that just ended, on the round page itself. Before
+ * this, the page rolled to the next round at the close and showed NO
+ * result for the round that just ended — only /positions did. §30:
+ * the card shows the most recently ended round INCLUDING the current
+ * round itself once it has ended, so the winner shows on the same
+ * tick /positions shows it instead of waiting for the cron to publish
+ * the next round. The winner comes from the last round's on-chain
+ * account when it has arrived, else from the Worker history record
+ * the resolver writes after the resolve tx; the prices are the
+ * resolver's start/close prices (the close price appears once the
+ * Worker record lands). Shown until the next round closes (then this
+ * card shows that round instead).
+ * Extracted (§36) so the `isRound && !round` early return below can
+ * show it too: when the Worker has no current round to serve, the
+ * page must still show the just-ended round's result and claim path
+ * instead of looking dead between rounds.
+ */
+function LastRoundCard({
+  lastRound,
+  lastWinner,
+}: {
+  lastRound: BtcRound | null;
+  lastWinner: "yes" | "no" | null;
+}) {
+  if (!lastRound) return null;
+  return (
+    <section className="card">
+      <h2>Last round</h2>
+      <p>
+        Round #{lastRound.round}:{" "}
+        {lastWinner ? (
+          <>
+            <strong>{lastWinner.toUpperCase()} won</strong>
+            {lastRound.endPrice !== undefined && (
+              <>
+                {" "}· Bitcoin ${lastRound.startPrice.toLocaleString("en-US")} → $
+                {lastRound.endPrice.toLocaleString("en-US")}
+              </>
+            )}
+          </>
+        ) : (
+          <>ended — the result is being decided</>
+        )}
+      </p>
+      <p className="small">
+        Ended {formatLocalDateTime(lastRound.endsAt)} in your local time.{" "}
+        {lastWinner
+          ? "Winners can claim from My positions."
+          : "Winners will be able to claim once it is resolved."}{" "}
+        <Link href="/positions">My positions →</Link>
+      </p>
+    </section>
+  );
+}
+
 export default function MarketClient({ id }: { id: string }) {
   const curated = getMarket(id);
   const wallet = useActiveWallet();
@@ -133,7 +190,7 @@ export default function MarketClient({ id }: { id: string }) {
   // The BTC round market (§21 item 5): the current round comes from the
   // Worker — pda, marketId and end time change every ~15 minutes.
   const isRound = id === ROUND_ID;
-  const { round, history } = useBtcRound();
+  const { round, history, stale: roundStale, refresh: refreshRound } = useBtcRound();
 
   const [view, setView] = useState<MarketView | null>(null);
   // §29 — the previous round's on-chain view (same batched read as the
@@ -157,8 +214,16 @@ export default function MarketClient({ id }: { id: string }) {
   // Confirm toggle (§34b): the Buy button arms on the first tap and
   // sends on the second. Disarmed whenever the trade changes.
   const [confirmArmed, setConfirmArmed] = useState(false);
+  // §36 P1#5 — the fresh quote for the confirm step (set by
+  // onBuyClick): the shares for the CURRENT live price, re-read on
+  // the first tap, so the second tap never sends on a stale preview.
+  // Null while no fresh re-quote has been done for this arm.
+  const [freshQuoteNote, setFreshQuoteNote] = useState<string | null>(null);
+  // "Checking the live price…" while the first-tap re-quote runs.
+  const [checkingQuote, setCheckingQuote] = useState(false);
   useEffect(() => {
     setConfirmArmed(false);
+    setFreshQuoteNote(null);
   }, [side, amountText]);
   /** Parsed amount + inline validation against the live balance. */
   const amountCheck = checkAmount(amountText, balances?.usdc ?? null);
@@ -481,17 +546,6 @@ export default function MarketClient({ id }: { id: string }) {
   // §20 finding #5: a market whose end time has passed must say so
   // from the first paint, never show the funding prompt while waiting
   // for the RPC. (Resolved can only be known from the chain.)
-  // §28: `expired` is ALSO decided by the clock, not only by the view
-  // — a view held in state is whatever the last successful poll
-  // returned, and its `expired` was computed at READ time, so a stale
-  // view keeps an ended market looking live (and keeps the §27
-  // awaiting predicate false) until a poll succeeds. The 1s clock
-  // (`now`, already in scope) flips it within 1s of the close even
-  // when every poll is failing.
-  const state = view?.state ?? cached;
-  const expired = state
-    ? state.expired || effectiveEndsAt * 1000 <= now
-    : effectiveEndsAt * 1000 <= now;
   // §22 finding #1 (CRITICAL) — this derivation AND the effect below
   // MUST run on every render, BEFORE any early return: the round
   // fallback below returns early while the Worker has no round yet, so
@@ -504,11 +558,63 @@ export default function MarketClient({ id }: { id: string }) {
   // pre-resolution state. Round 17 flipped resolved → awaiting →
   // resolved within a minute on /positions; this page shares the view
   // path, so it gets the same guard.
+  const state = view?.state ?? cached;
+  // §36 P1 — a real price exists only from a live view or the cached
+  // last-known state. Before either arrives, the page shows a loading
+  // state — never the 50% seed price as if it were live (the seed is
+  // a creation parameter, not a price). `yesPct` above keeps the seed
+  // only as a numeric fallback for code that needs a number; every
+  // DISPLAY below gates on hasPrice.
+  const hasPrice = state != null;
   const { resolved, winner } = effectiveOutcome(
     state?.resolved ?? false,
     state?.winner ?? null,
     pda ? pda.toBase58() : "",
   );
+  // §36 — `expired` for rounds (lib/roundExpired.ts). The old rule
+  // trusted `round.endsAt` against the clock unconditionally — and
+  // `round` can go STALE (a hung Worker fetch used to freeze it on
+  // the previous round forever, because the fetch had no timeout and
+  // never reached the `finally` that schedules the next poll). A
+  // stale record's `endsAt` is the previous round's close, so the
+  // clock check against it closed live round 135 for 12 minutes.
+  // Now: a live view for the current round's pda decides by its own
+  // `state.expired` (computed from the on-chain `endTs`); the clock
+  // check applies only when the round record is fresh; a stale
+  // record with no live view is "loading", never "closed".
+  // Regular (non-round) markets keep the §28 derivation exactly:
+  // §28: `expired` is ALSO decided by the clock, not only by the
+  // view — a view held in state is whatever the last successful poll
+  // returned, and its `expired` was computed at READ time, so a stale
+  // view keeps an ended market looking live (and keeps the §27
+  // awaiting predicate false) until a poll succeeds. The 1s clock
+  // (`now`, already in scope) flips it within 1s of the close even
+  // when every poll is failing.
+  // Residual tension, stated honestly: for rounds, a stale VIEW can
+  // now keep an ended round looking live for up to one poll cycle
+  // (its `expired` was computed at read time). That is the safe
+  // direction — the trade path re-quotes fresh before sending, so no
+  // bad trade can result — and it is what stops the false "Trading
+  // closed" that was the P0 bug.
+  const roundExpiry: RoundExpiryStatus | null = isRound
+    ? deriveRoundExpiry({
+        resolved,
+        hasLiveView: view !== null,
+        viewExpired: view?.state.expired ?? false,
+        roundFresh: !roundStale,
+        endsAtSec: effectiveEndsAt,
+        nowMs: now,
+      })
+    : null;
+  const expired = isRound
+    ? roundExpiry === "closed"
+    : state
+      ? state.expired || effectiveEndsAt * 1000 <= now
+      : effectiveEndsAt * 1000 <= now;
+  // §36 — stale round record + no live view: show a checking/retry
+  // state (below), never the trade ticket on a possibly-ended round
+  // and never "Trading closed".
+  const roundStaleNoView = isRound && roundExpiry === "loading";
   // §27 — keep the "awaiting resolution" predicate current (see the ref
   // declared above `load`): while this market has ended but the chain
   // has not confirmed the outcome, failed polls retry in 3s.
@@ -519,6 +625,11 @@ export default function MarketClient({ id }: { id: string }) {
   // The BTC round has no static pda — while the Worker has no round to
   // serve (between rounds, or the script hasn't published one yet) the
   // page says so honestly instead of showing an empty market.
+  // §36 — the page must never look dead between rounds: the last-round
+  // card (from history / selectLastRound, which already includes the
+  // current round itself once it has ended) stays visible above the
+  // "next round is being created" state, so a just-ended round's
+  // result and claim path stay on screen.
   if (isRound && !round) {
     return (
       <main>
@@ -526,6 +637,7 @@ export default function MarketClient({ id }: { id: string }) {
           <Link href="/">← All markets</Link>
         </p>
         <h1>{curated.question}</h1>
+        <LastRoundCard lastRound={lastRound} lastWinner={lastWinner} />
         <p>
           A new round starts every 15 minutes. The next one is being created
           right now — check back in a moment, or watch the Live strip on the{" "}
@@ -788,12 +900,56 @@ export default function MarketClient({ id }: { id: string }) {
   // arms the button ("Tap again to confirm") and only the second tap
   // sends. Changing the side or the amount disarms it (see the effect
   // by the amount state).
-  const onBuyClick = () => {
+  //
+  // §36 P1#5 — the first tap ALSO re-quotes from a FRESH on-chain
+  // read and shows the fresh shares BEFORE the second tap sends.
+  // Why (measured live 3 Dec 2026, scripts/investigate-preview-36.cjs,
+  // hidden_files/quote-investigation-36-2026-12-03.json): the quote
+  // math is exact — the helper reproduces the program (proven §17,
+  // simulation vs program 0.00003%) — but the preview is a
+  // point-in-time quote from a tiny pool (effective liquidity ~43
+  // coins on round 137 / btc-65k), so ONE other trader's few-coin
+  // trade moves the YES price ~10 points and the 10-coin quote ~16%.
+  // The click-test preview said ~12.9 (btc-65k at 71.5% quotes
+  // 12.855) and execution gave 15.0 — a ~5-coin opposing trade in
+  // between explains the whole gap. The other error sources do NOT:
+  // a 15s-stale poll moves the quote 0.04 shares, 60s of liquidity
+  // decay 0.07, a 60s-stale cached state overstates by 0.07 — all
+  // the wrong size AND the wrong sign (decay/caching overstate the
+  // preview; the click-test preview UNDERSTATED it). So the fix is
+  // not better math but a fresher quote at the decision point: the
+  // first tap re-reads the market and shows the fresh shares, and
+  // doBuy still re-quotes fresh before sending — a price move between
+  // the two taps is now visible in the confirm text instead of silent.
+  const onBuyClick = async () => {
     if (settings.requireConfirm && !confirmArmed) {
+      setCheckingQuote(true);
+      let freshShares: number | null = null;
+      try {
+        if (pda && amountValue !== null) {
+          const [v] = await fetchMarketViews([pda]);
+          if (v && !v.state.resolved) {
+            setView(v);
+            const dir: SwapDirection = side === "yes" ? "usdcToYes" : "usdcToNo";
+            freshShares = quoteSwap(v.account, dir, toRawCoins(amountValue)).out / 1_000_000;
+          }
+        }
+      } catch {
+        // Fresh read failed (RPC) — arm anyway with the displayed
+        // quote; doBuy re-quotes fresh again before sending.
+      } finally {
+        setCheckingQuote(false);
+      }
       setConfirmArmed(true);
+      setFreshQuoteNote(
+        freshShares !== null
+          ? `Live price checked just now — about ${freshShares.toFixed(1)} ${side.toUpperCase()} shares for ${amountValue} coins. Tap Buy again to send.`
+          : null,
+      );
       return;
     }
     setConfirmArmed(false);
+    setFreshQuoteNote(null);
     void doBuy();
   };
 
@@ -953,7 +1109,12 @@ export default function MarketClient({ id }: { id: string }) {
           <small> YES</small>
         </div>
         <p className="small">
-          {state ? (
+          {roundStaleNoView ? (
+            // §36 — the round record is stale, so its endsAt must not
+            // drive this chip: it would read "Ended" for a round that
+            // may still be live. Say we are checking instead.
+            <span className="count-chip">Checking…</span>
+          ) : state ? (
             <span className="count-chip">
               {/* §26 — tick every second from the fixed end time
                   (useNow), not only when the 15s poll lands. */}
@@ -966,16 +1127,28 @@ export default function MarketClient({ id }: { id: string }) {
           )}
           {resolved && winner ? ` · Ended — ${winner.toUpperCase()} won` : ""}
         </p>
-        <div className="bar" style={{ maxWidth: 420, margin: "12px auto" }}>
-          <div style={{ width: `${Math.max(1, Math.min(100, yesPct))}%` }} />
-        </div>
+        {hasPrice ? (
+          <div className="bar" style={{ maxWidth: 420, margin: "12px auto" }}>
+            <div style={{ width: `${Math.max(1, Math.min(100, yesPct))}%` }} />
+          </div>
+        ) : (
+          <div className="bar" style={{ maxWidth: 420, margin: "12px auto" }}>
+            <div style={{ width: "50%", background: "#e8e6e1" }} />
+          </div>
+        )}
         {/* ADOPT #5 + ADAPT #8 — one live AMM price, plainly: the price
             is the chance, in percent, for both sides. No odds formats,
             no order book, no Limit UI anywhere. */}
         <p className="small">
-          Price now: <strong>{fmtPct(yesPct)} YES</strong> ·{" "}
-          <strong>{fmtPct(100 - yesPct)} NO</strong> — one share costs about{" "}
-          {(yesPct / 100).toFixed(2)} coins for YES, {((100 - yesPct) / 100).toFixed(2)} for NO.
+          {hasPrice ? (
+            <>
+              Price now: <strong>{fmtPct(yesPct)} YES</strong> ·{" "}
+              <strong>{fmtPct(100 - yesPct)} NO</strong> — one share costs about{" "}
+              {(yesPct / 100).toFixed(2)} coins for YES, {((100 - yesPct) / 100).toFixed(2)} for NO.
+            </>
+          ) : (
+            "Loading live price…"
+          )}
         </p>
         <FreshnessLine
           lastUpdated={lastUpdated}
@@ -986,46 +1159,9 @@ export default function MarketClient({ id }: { id: string }) {
       </div>
 
       {/* §29 — the round that just ended, on the round page itself.
-          Before this, the page rolled to the next round at the close
-          and showed NO result for the round that just ended — only
-          /positions did. §30: the card shows the most recently ended
-          round INCLUDING the current round itself once it has ended,
-          so the winner shows on the same tick /positions shows it
-          instead of waiting for the cron to publish the next round.
-          The winner comes from the last round's on-chain account when
-          it has arrived, else from the Worker history record the
-          resolver writes after the resolve tx; the prices are the
-          resolver's start/close prices (the close price appears once
-          the Worker record lands). Shown until the next round closes
-          (then this card shows that round instead). */}
-      {isRound && lastRound && (
-        <section className="card">
-          <h2>Last round</h2>
-          <p>
-            Round #{lastRound.round}:{" "}
-            {lastWinner ? (
-              <>
-                <strong>{lastWinner.toUpperCase()} won</strong>
-                {lastRound.endPrice !== undefined && (
-                  <>
-                    {" "}· Bitcoin ${lastRound.startPrice.toLocaleString("en-US")} → $
-                    {lastRound.endPrice.toLocaleString("en-US")}
-                  </>
-                )}
-              </>
-            ) : (
-              <>ended — the result is being decided</>
-            )}
-          </p>
-          <p className="small">
-            Ended {formatLocalDateTime(lastRound.endsAt)} in your local time.{" "}
-            {lastWinner
-              ? "Winners can claim from My positions."
-              : "Winners will be able to claim once it is resolved."}{" "}
-            <Link href="/positions">My positions →</Link>
-          </p>
-        </section>
-      )}
+          See LastRoundCard above (extracted §36 so the `isRound &&
+          !round` early return can show it too). */}
+      {isRound && <LastRoundCard lastRound={lastRound} lastWinner={lastWinner} />}
 
       {notice && (
         <div className="card" style={{ borderColor: notice.kind === "err" ? "#be123c" : undefined }}>
@@ -1041,7 +1177,37 @@ export default function MarketClient({ id }: { id: string }) {
         </div>
       )}
 
-      {!resolved && !expired && (
+      {/* §36 — stale round record + no live on-chain view: we cannot
+          tell whether this round has ended, so the page says it is
+          checking and retries — it never shows "Trading closed" from
+          a record we do not trust, and the trade ticket stays hidden
+          until the round is known live (a trade needs a live view
+          for its quote anyway). The round poll retries on its own
+          every 15s; the button fetches the round + the market now. */}
+      {roundStaleNoView && (
+        <section className="card">
+          <h2>Checking the latest round…</h2>
+          <p>
+            The round data is out of date — the last update was more
+            than 30 seconds ago. The round may still be live, so it is
+            not shown as ended. Checking again automatically.
+          </p>
+          <p>
+            <button
+              type="button"
+              className="chip"
+              onClick={() => {
+                refreshRound();
+                void pollRefresh();
+              }}
+            >
+              Retry now
+            </button>
+          </p>
+        </section>
+      )}
+
+      {!resolved && !expired && !roundStaleNoView && (
         <section className="card" id="trade-ticket">
           <h2>What do you think?</h2>
           <div className="yn-grid">
@@ -1172,21 +1338,27 @@ export default function MarketClient({ id }: { id: string }) {
           <button
             className={`cta ${side === "yes" ? "green" : "red"}`}
             onClick={onBuyClick}
-            disabled={busy || !canTrade || !quote || amountCheck.error !== null}
+            disabled={busy || checkingQuote || !canTrade || !quote || amountCheck.error !== null}
           >
             {busy
               ? "Working…"
-              : confirmArmed
-                ? `Tap again to confirm — buy ${side.toUpperCase()} for ${amountValue} coins`
-                : amountValue !== null
-                  ? `Buy ${side.toUpperCase()} for ${amountValue} coins`
-                  : `Buy ${side.toUpperCase()}`}
+              : checkingQuote
+                ? "Checking the live price…"
+                : confirmArmed
+                  ? `Tap again to confirm — buy ${side.toUpperCase()} for ${amountValue} coins`
+                  : amountValue !== null
+                    ? `Buy ${side.toUpperCase()} for ${amountValue} coins`
+                    : `Buy ${side.toUpperCase()}`}
           </button>
-          {/* §34 — the confirm toggle's second tap, stated plainly. */}
+          {/* §34 — the confirm toggle's second tap, stated plainly.
+              §36 P1#5 — with the fresh quote from the first tap: the
+              shares the user is about to buy are the just-checked
+              ones, not the up-to-15s-old preview. */}
           {confirmArmed && !busy && (
             <p className="small">
-              Tap Buy again to send this trade — {amountValue} coins for{" "}
-              {side.toUpperCase()}. Change the side or the amount to cancel.
+              {freshQuoteNote ??
+                `Tap Buy again to send this trade — ${amountValue} coins for ${side.toUpperCase()}.`}{" "}
+              Change the side or the amount to cancel.
             </p>
           )}
           {/* Buy is also disabled while the first live price has not arrived
@@ -1462,13 +1634,27 @@ export default function MarketClient({ id }: { id: string }) {
       {/* ADAPT #7 — the ticket pinned at the bottom on phones: price +
           Buy YES / Buy NO. Tapping a side selects it and scrolls to the
           ticket — it never buys by itself. Desktop keeps the ticket
-          inline (the bar is hidden there). */}
-      {!resolved && !expired && (
+          inline (the bar is hidden there).
+          §36 P1 — why the click-test saw NO bar at 390px on the live
+          round page: this bar renders exactly when the ticket does
+          (!resolved && !expired), and the P0 bug marked live round 135
+          expired from a stale Worker endsAt — so the ticket AND the bar
+          both vanished, and the page said "Trading closed". The bar
+          itself (fixed, shown ≤640px in globals.css) was never broken:
+          with the P0 derivation fixed, a live market shows it. The
+          condition below is deliberately the ticket's own condition, so
+          the bar can never appear on an ended market or disappear from
+          a live one. Verified in the built HTML (test-p1-36). */}
+      {!resolved && !expired && !roundStaleNoView && (
         <>
           <div className="trade-bar">
             <div className="trade-bar-inner">
               <span className="trade-bar-price">
-                YES {fmtPct(yesPct)} · NO {fmtPct(100 - yesPct)}
+                {hasPrice ? (
+                  <>YES {fmtPct(yesPct)} · NO {fmtPct(100 - yesPct)}</>
+                ) : (
+                  "Loading live price…"
+                )}
               </span>
               <button
                 type="button"

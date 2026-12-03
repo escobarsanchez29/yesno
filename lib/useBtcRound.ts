@@ -17,6 +17,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ROUNDS_URL } from "./constants";
+import {
+  ROUND_FETCH_TIMEOUT_MS,
+  isRoundDataStale,
+} from "./roundExpired";
 
 export interface BtcRound {
   /** Round number (1, 2, 3…). */
@@ -51,6 +55,19 @@ export interface RoundState {
   history: BtcRound[];
   /** True while the first fetch is still running. */
   loading: boolean;
+  /** Wall-clock ms of the last SUCCESSFUL Worker fetch (null before
+   * the first success). §36 — the freshness signal the round page's
+   * `expired` rule reads: a `round` older than this must never close
+   * a live round by the clock. */
+  lastUpdated: number | null;
+  /** True when no Worker fetch has succeeded for >30s. Computed at
+   * render time from `lastUpdated`, so callers that re-render on the
+   * 1s clock (MarketClient's `useNow`, home's `nowTick`) see it flip
+   * within a second of the threshold. */
+  stale: boolean;
+  /** Fetch the Worker again right now (the "Retry now" button in the
+   * §36 loading state). The 15s poll keeps running either way. */
+  refresh: () => void;
 }
 
 /**
@@ -83,6 +100,11 @@ export function useBtcRound(pollMs = 15_000): RoundState {
   const [round, setRound] = useState<BtcRound | null>(null);
   const [history, setHistory] = useState<BtcRound[]>([]);
   const [loading, setLoading] = useState(true);
+  const [lastUpdated, setLastUpdated] = useState<number | null>(null);
+  // §36 — manual refresh trigger: bumping it re-runs the effect below,
+  // which fetches immediately instead of waiting for the next tick.
+  const [refreshTick, setRefreshTick] = useState(0);
+  const refresh = () => setRefreshTick((t) => t + 1);
 
   // §26 — remember every round this browser has ever seen (ref +
   // localStorage), and merge it into the fetched history. The Worker
@@ -123,8 +145,18 @@ export function useBtcRound(pollMs = 15_000): RoundState {
     // publish window still shows the just-ended round.
     seenRef.current = loadSeen();
     const fetchRound = async () => {
+      // §36 fix 1 — the Worker fetch has a timeout now. Before this,
+      // a hung fetch never resolved and never reached the `finally`
+      // that schedules the next poll, so ONE hung fetch silently
+      // killed all future round updates for that page instance and
+      // froze `round` on the previous round forever (the P0 bug:
+      // round 135 showed "Trading closed" for 12 minutes while live).
+      // Aborting lets the fetch reject, the catch keeps the last
+      // known round, and the `finally` still schedules the next poll.
+      const ctrl = new AbortController();
+      const timeoutId = setTimeout(() => ctrl.abort(), ROUND_FETCH_TIMEOUT_MS);
       try {
-        const res = await fetch(ROUNDS_URL, { cache: "no-store" });
+        const res = await fetch(ROUNDS_URL, { cache: "no-store", signal: ctrl.signal });
         if (!res.ok) throw new Error(`rounds ${res.status}`);
         const data = (await res.json()) as {
           round?: BtcRound | null;
@@ -132,6 +164,7 @@ export function useBtcRound(pollMs = 15_000): RoundState {
         };
         if (!cancelled) {
           setRound(data.round ?? null);
+          setLastUpdated(Date.now());
           // Merge what the Worker says with what this browser has seen.
           const fetched = Array.isArray(data.history) ? data.history : [];
           const seen = [...seenRef.current];
@@ -153,6 +186,7 @@ export function useBtcRound(pollMs = 15_000): RoundState {
         // Worker unreachable — keep the last known round (it may still
         // be tradable); the next poll retries. Never invent a round.
       } finally {
+        clearTimeout(timeoutId);
         if (!cancelled) {
           setLoading(false);
           timer = setTimeout(() => void fetchRound(), pollMs);
@@ -164,7 +198,16 @@ export function useBtcRound(pollMs = 15_000): RoundState {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [pollMs]);
+  }, [pollMs, refreshTick]);
 
-  return { round, history, loading };
+  // §36 — freshness is read at render time, so a caller on the 1s
+  // clock sees `stale` flip promptly without a timer in this hook.
+  return {
+    round,
+    history,
+    loading,
+    lastUpdated,
+    stale: isRoundDataStale(lastUpdated, Date.now()),
+    refresh,
+  };
 }

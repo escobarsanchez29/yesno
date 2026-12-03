@@ -13,6 +13,13 @@ import {
   type ActivityEntry,
   type OnChainSig,
 } from "../../lib/tradeLog";
+import {
+  ACTIVITY_SIGS_TIMEOUT_MS,
+  ACTIVITY_TX_CONCURRENCY,
+  ACTIVITY_TX_TIMEOUT_MS,
+  unknownSigs,
+  withTimeout,
+} from "../../lib/activityFetch";
 import { formatLocalDateTime } from "../../lib/formatLocal";
 import { getBalances } from "../../lib/burner";
 import { WalletBox } from "../../lib/WalletBox";
@@ -474,10 +481,21 @@ export default function PositionsPage() {
   // this device); the on-chain fetch only adds trades the log does
   // not know about. Faucet/drip transactions are not trades and are
   // filtered out (they touch no market PDA and are not in the log).
+  // §36 P1 — BOUNDED + PROGRESSIVE: the old version did
+  // getSignaturesForAddress + up to 25 unbounded getTransaction
+  // calls, 5 at a time, with NO timeouts — in a public-RPC 429 storm
+  // one slow call stalled the whole section and old history took
+  // ~10 minutes to appear. Now every call races a timeout (lib/
+  // activityFetch), transactions are fetched ONLY for signatures the
+  // local log does not already know, at most 10 per load, and each
+  // 5-at-a-time chunk merges into the list as soon as it lands — so
+  // the section shows partial results in seconds instead of a
+  // 10-minute blank. The local log still renders immediately.
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
   const [activityLoading, setActivityLoading] = useState(false);
   const [activityOnchainOk, setActivityOnchainOk] = useState<boolean | null>(null);
   const [activityError, setActivityError] = useState<string | null>(null);
+  const [activityCapped, setActivityCapped] = useState(false);
   const loadActivity = useCallback(async () => {
     if (!publicKey) return;
     const walletAddr = publicKey.toBase58();
@@ -485,22 +503,40 @@ export default function PositionsPage() {
     // Local entries first — the on-chain fetch only adds to them.
     setActivity(mergeActivity(local, [], walletAddr, {}));
     setActivityLoading(true);
+    setActivityCapped(false);
     try {
       const conn = getConnection();
-      const sigs = await conn.getSignaturesForAddress(publicKey, { limit: 25 });
+      const sigs = await withTimeout(
+        conn.getSignaturesForAddress(publicKey, { limit: 25 }),
+        ACTIVITY_SIGS_TIMEOUT_MS,
+        "signatures",
+      );
       const pdaToId: Record<string, string> = {};
       for (const m of liveMarkets) pdaToId[m.pda.toBase58()] = m.id;
+      // Only signatures the log does not already know need a
+      // transaction fetch — and at most 10 per load (bounded).
+      const logged = new Set(local.map((e) => e.sig));
+      const toFetch = unknownSigs(
+        sigs.map((s) => s.signature),
+        logged,
+      );
+      setActivityCapped(
+        sigs.filter((s) => !logged.has(s.signature)).length > toFetch.length,
+      );
+      const bySig = new Map(sigs.map((s) => [s.signature, s]));
       const onchain: OnChainSig[] = [];
-      for (let i = 0; i < sigs.length; i += 5) {
-        const chunk = sigs.slice(i, i + 5);
+      for (let i = 0; i < toFetch.length; i += ACTIVITY_TX_CONCURRENCY) {
+        const chunk = toFetch.slice(i, i + ACTIVITY_TX_CONCURRENCY);
         const txs = await Promise.all(
-          chunk.map((s) =>
-            conn
-              .getTransaction(s.signature, { maxSupportedTransactionVersion: 0 })
-              .catch(() => null),
+          chunk.map((sig) =>
+            withTimeout(
+              conn.getTransaction(sig, { maxSupportedTransactionVersion: 0 }),
+              ACTIVITY_TX_TIMEOUT_MS,
+              "transaction",
+            ).catch(() => null),
           ),
         );
-        chunk.forEach((s, j) => {
+        chunk.forEach((sig, j) => {
           const tx = txs[j];
           let marketPda: string | null = null;
           // getAccountKeys() covers both legacy and v0 messages: the
@@ -515,13 +551,17 @@ export default function PositionsPage() {
               }
             }
           }
-          const inLog = local.some((e) => e.sig === s.signature);
-          if (marketPda || inLog) {
-            onchain.push({ sig: s.signature, blockTime: s.blockTime ?? null, marketPda });
+          if (marketPda) {
+            onchain.push({
+              sig,
+              blockTime: bySig.get(sig)?.blockTime ?? null,
+              marketPda,
+            });
           }
         });
+        // Progressive: show this chunk now, do not wait for the rest.
+        setActivity(mergeActivity(local, onchain, walletAddr, pdaToId));
       }
-      setActivity(mergeActivity(local, onchain, walletAddr, pdaToId));
       setActivityOnchainOk(true);
       setActivityError(null);
     } catch (e) {
@@ -1020,6 +1060,20 @@ export default function PositionsPage() {
                 {activityLoading ? "Refreshing…" : "Refresh activity"}
               </button>
             </p>
+            {/* §36 P1 — progressive fetch: the list above already shows
+                what is known; this line says more is still coming
+                instead of leaving a silent half-loaded list. The cap
+                note says honestly when only the newest on-chain trades
+                were checked this load. */}
+            {activityLoading && (
+              <p className="small">Still reading older on-chain history…</p>
+            )}
+            {activityCapped && !activityLoading && (
+              <p className="small">
+                Only the newest on-chain trades were checked this time —
+                older ones may appear on the next refresh.
+              </p>
+            )}
           </>
         )}
       </section>

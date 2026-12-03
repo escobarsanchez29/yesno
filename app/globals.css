@@ -250,6 +250,12 @@ button:disabled { transform: none !important; }
   display: inline-block; font-size: 13px; font-weight: 700; color: var(--ink);
   background: #f5f4f1; border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px;
   white-space: nowrap;
+  /* §36 P1 — fixed width, so the countdown text ticking every second
+     ("14m 9s left" vs "14m 10s left") never changes the chip's width
+     and never shifts the card/link under a tap. 12ch covers the
+     longest common form ("14m 59s left"); tabular-nums keeps the
+     digits themselves from jittering. */
+  font-variant-numeric: tabular-nums; min-width: 12ch; text-align: center;
 }
 
 /* ---- price flash (green up / red down, briefly) ---- */

@@ -22,12 +22,20 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useActiveWallet } from "./useActiveWallet";
-import { requestConnectWallet } from "./externalWallet";
+import {
+  clearConnectError,
+  requestConnectWallet,
+  useExternalWallet,
+} from "./externalWallet";
 
 export function HeaderWallet() {
   const wallet = useActiveWallet();
   const { publicKey, balances, canTrade, status, error, fundNotice, drip, refresh, source, walletName } =
     wallet;
+  // §36 P1 — the last connect failure, if any (recorded by the bridge's
+  // onError). Shown in the popover, which is still open behind the
+  // adapter modal when the failure happens.
+  const { connectError } = useExternalWallet();
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -206,6 +214,41 @@ export function HeaderWallet() {
                 {connecting ? "Opening…" : "Connect wallet"}
               </button>{" "}
               <span className="small">Phantom or Solflare, devnet only.</span>
+            </p>
+          )}
+          {/* §36 P1 — a failed connect used to close the modal silently
+              (the adapter modal closes on pick, before connect runs, and
+              the error only reached onError). Say what happened and how
+              to fix it, right here in the popover — with the install
+              link for the wallet that was picked. Matches the install
+              interstitial Solflare already shows when it is missing. */}
+          {connectError && (
+            <p className="error" role="alert">
+              {connectError.notInstalled ? (
+                <>
+                  {connectError.walletName} is not installed in this browser.{" "}
+                  <a
+                    href={
+                      connectError.walletName === "Solflare"
+                        ? "https://solflare.com/download"
+                        : "https://phantom.com/download"
+                    }
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Install {connectError.walletName}
+                  </a>{" "}
+                  and try again — or keep playing with the free play wallet, no install needed.
+                </>
+              ) : (
+                <>
+                  {connectError.walletName} could not connect just now. Check the wallet
+                  is unlocked and on devnet, then try again.
+                </>
+              )}{" "}
+              <button type="button" className="chip" onClick={clearConnectError}>
+                Dismiss
+              </button>
             </p>
           )}
           <p className="small">

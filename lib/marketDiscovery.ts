@@ -105,3 +105,100 @@ export function sortMarkets<T extends DiscoverableMarket>(
   if (sort === "active") return list.sort((a, b) => compareActive(info[a.id], info[b.id]));
   return list.reverse();
 }
+
+// ---- sort persistence (§36 P1) ------------------------------------------
+// Same localStorage pattern as settings/favorites: the sort choice
+// survives a reload instead of resetting to "Ending soon".
+
+export const SORT_KEY = "yesno-sort-v1";
+
+/** Validate a stored sort value — anything unknown falls back to "ending". */
+export function parseSort(raw: unknown): SortKey {
+  return raw === "active" || raw === "newest" ? raw : "ending";
+}
+
+export function loadSort(storage?: Pick<Storage, "getItem">): SortKey {
+  try {
+    const s = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const raw = s?.getItem(SORT_KEY);
+    if (!raw) return "ending";
+    return parseSort(JSON.parse(raw));
+  } catch {
+    return "ending";
+  }
+}
+
+export function saveSort(
+  sort: SortKey,
+  storage?: Pick<Storage, "setItem">,
+): void {
+  try {
+    const s = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    s?.setItem(SORT_KEY, JSON.stringify(parseSort(sort)));
+  } catch {
+    // Storage full/blocked — the sort just does not persist this session.
+  }
+}
+
+// ---- hide-resolved BEFORE the first live read (§36 P1) -------------------
+/**
+ * Pre-price resolved guess for the hide-resolved filter. Before any
+ * live view has arrived, a market counts as resolved when EITHER its
+ * resolution was already latched on this device (exact, from an
+ * earlier on-chain read) OR its trading has already ended by the
+ * clock (resolution only ever happens after the end, so an ended
+ * market can never be a live one the filter must keep). The first
+ * successful poll replaces this guess with the real on-chain flag —
+ * an ended-but-unresolved market reappears then. Pure, so the
+ * regression test can drive it without React.
+ */
+export function preLoadResolved(
+  m: { endsAt: number },
+  latchedResolved: boolean,
+  nowMs: number,
+): boolean {
+  return latchedResolved || (m.endsAt > 0 && m.endsAt * 1000 <= nowMs);
+}
+
+// ---- "Market of the day" rotation (§36 P1) --------------------------------
+/**
+ * RULE (the whole rule, stated here so the home page cannot drift from
+ * it): each LOCAL calendar day picks ONE market, deterministically,
+ * from the LIVE Crypto markets — on-chain (a pda), trading still open
+ * (endsAt in the future), not resolved. Candidates are sorted by id
+ * and the pick is index = (local days since the epoch) % count, so the
+ * same day always shows the same market on every device, the market
+ * changes at local midnight, and an EXPIRED market can never be
+ * "today's" — the old code hardcoded `btc-daily-61000`, which ended
+ * 2 Dec and kept showing as "Today's daily market" on 3 Dec.
+ * Returns null when no live Crypto market exists (the section hides).
+ */
+export interface DailyMarketCandidate {
+  id: string;
+  category: string;
+  pda: string | null;
+  endsAt: number;
+}
+
+export function selectDailyMarket<T extends DailyMarketCandidate>(
+  markets: T[],
+  nowMs: number,
+  resolvedIds?: ReadonlySet<string>,
+): T | null {
+  const nowSec = nowMs / 1000;
+  const candidates = markets
+    .filter(
+      (m) =>
+        m.pda &&
+        m.category === "Crypto" &&
+        m.endsAt > nowSec &&
+        !resolvedIds?.has(m.id),
+    )
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  if (candidates.length === 0) return null;
+  const d = new Date(nowMs);
+  const dayNumber = Math.floor(
+    Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000,
+  );
+  return candidates[dayNumber % candidates.length];
+}

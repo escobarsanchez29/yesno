@@ -33,6 +33,7 @@
 // Devnet only, like everything else in this app.
 "use client";
 
+import { useSyncExternalStore } from "react";
 import type { Transaction, VersionedTransaction } from "@solana/web3.js";
 import { AnchorProvider } from "@anchor-lang/core";
 import { PublicKey } from "@solana/web3.js";
@@ -56,6 +57,16 @@ export interface ExternalWalletState {
   walletName: string | null;
   /** True while a "Connect wallet" click is waiting for the modal. */
   connectRequested: boolean;
+  /**
+   * §36 P1 — the last connect failure, or null. The wallet-adapter
+   * modal closes the moment a wallet is picked (before connect even
+   * runs), and a failed connect only reaches the `onError` callback —
+   * with no listener that failure was silent: picking Phantom with
+   * no extension installed closed the modal and nothing happened.
+   * The bridge records the failure here and the header popover shows
+   * it with install guidance instead.
+   */
+  connectError: { walletName: string; notInstalled: boolean } | null;
 }
 
 const initialState: ExternalWalletState = {
@@ -64,6 +75,7 @@ const initialState: ExternalWalletState = {
   publicKey: null,
   walletName: null,
   connectRequested: false,
+  connectError: null,
 };
 
 let state: ExternalWalletState = { ...initialState };
@@ -90,11 +102,48 @@ export function getExternalServerSnapshot(): ExternalWalletState {
   return initialState;
 }
 
+/** Live external-wallet state for any component (header popover, ticket). */
+export function useExternalWallet(): ExternalWalletState {
+  return useSyncExternalStore(subscribeExternal, getExternalSnapshot, getExternalServerSnapshot);
+}
+
 /** Ask the bridge to open the wallet modal (the "Connect wallet" button). */
 export function requestConnectWallet(): void {
   if (state.connected) return;
-  state = { ...state, connectRequested: true };
+  // A fresh attempt clears the previous failure — the popover shows
+  // the new outcome, never a stale one.
+  state = { ...state, connectRequested: true, connectError: null };
   emit();
+}
+
+/** The bridge calls this when a connect attempt fails (onError). */
+export function setConnectError(walletName: string, notInstalled: boolean): void {
+  state = { ...state, connectError: { walletName, notInstalled } };
+  emit();
+}
+
+/** Clear a shown connect failure (a later successful connect also clears it). */
+export function clearConnectError(): void {
+  if (!state.connectError) return;
+  state = { ...state, connectError: null };
+  emit();
+}
+
+/**
+ * The name of the wallet most recently selected in the adapter modal.
+ * The `onError` callback receives only the error — not which wallet
+ * was picked — so the bridge tracks the selection here (Sync updates
+ * it whenever useWallet()'s selected wallet changes) and the error
+ * handler reads it back to name the wallet in the message.
+ */
+let lastSelectedWalletName: string | null = null;
+
+export function noteSelectedWallet(name: string | null): void {
+  lastSelectedWalletName = name;
+}
+
+export function getLastSelectedWalletName(): string | null {
+  return lastSelectedWalletName;
 }
 
 /** The bridge calls this once it has opened the modal. */
@@ -119,6 +168,8 @@ export function registerAdapter(next: AdapterApi | null): void {
         publicKey: next.publicKey,
         walletName: next.walletName,
         connectRequested: false,
+        // A successful connect clears any earlier failure (§36 P1).
+        connectError: null,
       }
     : { ...initialState };
   emit();

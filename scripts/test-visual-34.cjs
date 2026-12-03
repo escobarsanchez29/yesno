@@ -11,9 +11,17 @@
 //  C. .mimg-3d system (lib/MarketImage.tsx + app/globals.css): stage
 //     wraps image AND fallback, sheen present, five depth cues in CSS
 //     (tilt, shadow, glow, sheen, hover lift), reduced-motion freeze.
-//  D. built HTML coverage: mimg-3d 35x on home, 1x on detail, one
+//  D. built HTML coverage: mimg-3d 34x on home, 1x on detail, one
 //     <img> + one sheen per stage, no market <img> outside
 //     MarketImage (no flat-image regressions).
+//     §36 P1 — was 35: the 35th stage was the ENDED demo market
+//     (demo-2plus2, resolved YES) in the "Live now" strip of the
+//     static HTML. The pre-price hide-resolved rule (§36 P1#1) now
+//     keeps ended markets out of the live strip before the first
+//     poll — the same as after it — so the strip has 2 cards (the
+//     rotating daily + the ending-soon market) instead of 3. The
+//     1:1:1 stage/img/sheen invariant below is what guards the 3D
+//     system; the absolute count follows the strip contents.
 //  E. watermark (app/globals.css + built CSS): body::before fixed
 //     behind content, two data-URI tiles baked to 5% opacity, content
 //     paints above (.wrap z-index 1), smaller on <=640px.
@@ -127,16 +135,16 @@ check("CSS: logo gets one soft drop-shadow, none baked in the SVG",
   css.includes(".logo-brand svg") && css.includes("drop-shadow(0 2px 4px rgba(15, 23, 42, 0.14))"));
 
 console.log("== D. built HTML coverage / no flat images ==");
-check("home: .mimg-3d 35x (cards + Live strip + Market of the day)",
-  count(homeHtml, "mimg-3d") === 35, `got ${count(homeHtml, "mimg-3d")}`);
+check("home: .mimg-3d 34x (cards + Live strip + Market of the day)",
+  count(homeHtml, "mimg-3d") === 34, `got ${count(homeHtml, "mimg-3d")}`);
 check("detail: .mimg-3d 1x", count(detailHtml, "mimg-3d") === 1,
   `got ${count(detailHtml, "mimg-3d")}`);
-check("home: one <img> per stage (35)", count(homeHtml, "<img") === 35,
+check("home: one <img> per stage (34)", count(homeHtml, "<img") === 34,
   `got ${count(homeHtml, "<img")}`);
-check("home: one sheen per stage (35)", count(homeHtml, "mimg-sheen") === 35,
+check("home: one sheen per stage (34)", count(homeHtml, "mimg-sheen") === 34,
   `got ${count(homeHtml, "mimg-sheen")}`);
-check("home: one .mimg tile per stage (35)",
-  count(homeHtml, 'class="mimg"') + count(homeHtml, 'class="mimg mimg-contain"') === 35,
+check("home: one .mimg tile per stage (34)",
+  count(homeHtml, 'class="mimg"') + count(homeHtml, 'class="mimg mimg-contain"') === 34,
   `got ${count(homeHtml, 'class="mimg"') + count(homeHtml, 'class="mimg mimg-contain"')}`);
 // No market <img> anywhere except MarketImage.tsx: walk app/ + lib/.
 let strayImg = [];
