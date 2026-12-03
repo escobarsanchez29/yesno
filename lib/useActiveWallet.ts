@@ -32,6 +32,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { fundBurner, getBalances, type Balances } from "./burner";
 import { useBurnerWallet, type BurnerStatus, type BurnerWallet } from "./useBurnerWallet";
 import { getConnection } from "./solana";
+import { friendlyErrorMessage } from "./friendlyError";
 import {
   disconnectExternal,
   getExternalClient,
@@ -81,7 +82,9 @@ export function useActiveWallet(): ActiveWallet {
         setExtError(null);
       } catch (e) {
         if (cancelled) return;
-        setExtError(e instanceof Error ? e.message : "Could not read your wallet.");
+        // §40 — never surface the raw error (same class as the §39
+        // click-test claim error): one short plain sentence.
+        setExtError(friendlyErrorMessage(e));
         setExtStatus("error");
       }
     })();
@@ -100,7 +103,9 @@ export function useActiveWallet(): ActiveWallet {
       setExtError(null);
       return b;
     } catch (e) {
-      setExtError(e instanceof Error ? e.message : "Could not read your wallet.");
+      // §40 — never surface the raw error (same class as the §39
+      // click-test claim error): one short plain sentence.
+      setExtError(friendlyErrorMessage(e));
       setExtStatus("error");
       throw e;
     }

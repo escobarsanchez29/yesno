@@ -34,10 +34,13 @@ import { grossValue, netSellValue, resolvedYesPct } from "../../lib/positionValu
 import {
   fetchAllPositions,
   fetchMarketViews,
+  fetchPosition,
   fmtPct,
   getConnection,
   type MarketView,
 } from "../../lib/solana";
+import { friendlyErrorMessage } from "../../lib/friendlyError";
+import { claimLanded, claimWithRetries } from "../../lib/claimRetry";
 import { useBtcRound } from "../../lib/useBtcRound";
 import { TICK_ATTEMPT_TIMEOUT_MS, usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
@@ -229,9 +232,10 @@ export default function PositionsPage() {
       // A failed positions read is NOT "no positions" — say so, and
       // offer a retry, instead of showing the empty state.
       console.warn("positions read failed", e);
-      setPosError(
-        e instanceof Error ? e.message : "Could not read your positions.",
-      );
+      // §40 — never surface the raw error (the §39 click-test showed
+      // "failed to get info about account …: TypeError: Failed to
+      // fetch" inside this card): one short plain sentence only.
+      setPosError(friendlyErrorMessage(e));
       // §39 — a failed REFRESH must never wipe rows already loaded:
       // the §38 click-test showed a failed background refresh
       // replacing the whole positions list with "Couldn't load your
@@ -684,7 +688,9 @@ export default function PositionsPage() {
       // section says so honestly instead of showing empty. Retry in
       // the background.
       setActivityOnchainOk(false);
-      setActivityError(e instanceof Error ? e.message : "Could not read on-chain history.");
+      // §40 — never surface the raw error in the note (same class as
+      // the §39 click-test claim error): one short plain sentence.
+      setActivityError(friendlyErrorMessage(e));
       scheduleActivityRetry();
     } finally {
       setActivityLoading(false);
@@ -804,9 +810,11 @@ export default function PositionsPage() {
       });
       void loadActivity();
     } catch (e) {
+      // §40 — never surface the raw error (same class as the §39
+      // click-test claim error): one short plain sentence.
       setNotice({
         kind: "err",
-        text: e instanceof Error ? e.message : "Something went wrong. Try again.",
+        text: friendlyErrorMessage(e),
       });
     } finally {
       setBusy(false);
@@ -819,33 +827,70 @@ export default function PositionsPage() {
     setNotice({ kind: "busy", text: "Claiming your winnings…" });
     try {
       const usdcBefore = balances?.usdc ?? 0;
-      const sig = await client.send.claimWinnings(row.pda);
+      const winningBefore = row.winningBalance;
+      // §40 — retry transient claim sends with backoff (the §39
+      // click-test needed 5 manual attempts in a flaky-RPC window):
+      // claimWithRetries verifies on-chain before every retry that
+      // the claim did not already land — a retry can never
+      // double-claim. The busy notice shows the retries honestly.
+      const out = await claimWithRetries(
+        () => client.send.claimWinnings(row.pda),
+        {
+          verifyLanded: async () => {
+            try {
+              const after = await fetchPosition(row.pda, publicKey);
+              const afterWinning =
+                row.winner === "yes"
+                  ? after.yes
+                  : row.winner === "no"
+                    ? after.no
+                    : null;
+              return claimLanded(winningBefore, afterWinning);
+            } catch {
+              return false;
+            }
+          },
+          onRetry: (attempt, total) =>
+            setNotice({
+              kind: "busy",
+              text: `Claiming… retrying (${attempt} of ${total})…`,
+            }),
+        },
+      );
+      const sig = out.value;
       setNotice({
         kind: "ok",
         text: `Claimed ${row.winningBalance.toFixed(1)} coins — you won!`,
-        sigs: [sig],
+        sigs: sig ? [sig] : undefined,
       });
-      // §34 — record the claim for the Activity log below.
-      recordTrade({
-        sig,
-        wallet: publicKey.toBase58(),
-        marketId: row.id,
-        pda: row.pda.toBase58(),
-        kind: "claim",
-        side: row.winner,
-        amountIn: row.winningBalance,
-        amountOut: row.winningBalance,
-        at: Date.now(),
-      });
+      // §34 — record the claim for the Activity log below. A claim
+      // verified-landed without a signature (the send threw after
+      // the tx confirmed) has no signature to record — same as the
+      // verified-landed buy path on the round page.
+      if (sig) {
+        recordTrade({
+          sig,
+          wallet: publicKey.toBase58(),
+          marketId: row.id,
+          pda: row.pda.toBase58(),
+          kind: "claim",
+          side: row.winner,
+          amountIn: row.winningBalance,
+          amountOut: row.winningBalance,
+          at: Date.now(),
+        });
+      }
       // §26 — balance refresh FIRST and verified (see doSell): a racing
       // read caches the pre-claim balance and the header stays stale.
       await refreshExpecting(usdcBefore + row.winningBalance);
       await pollRefresh();
       void loadActivity();
     } catch (e) {
+      // §40 — never surface the raw error (the §39 click-test claim
+      // error was exactly this shape): one short plain sentence.
       setNotice({
         kind: "err",
-        text: e instanceof Error ? e.message : "Something went wrong. Try again.",
+        text: friendlyErrorMessage(e),
       });
     } finally {
       setBusy(false);
@@ -862,22 +907,54 @@ export default function PositionsPage() {
     const usdcBefore = balances?.usdc ?? 0;
     for (const row of claimable) {
       try {
-        const sig = await client.send.claimWinnings(row.pda);
-        sigs.push(sig);
+        // §40 — same automatic retry as claimOne (the §39 click-test
+        // needed 5 manual attempts in a flaky-RPC window): verify
+        // on-chain before every retry, so a retry can never
+        // double-claim. A row verified-landed without a signature
+        // still counts as claimed (its coins paid); only the
+        // Activity record needs a signature.
+        const out = await claimWithRetries(
+          () => client.send.claimWinnings(row.pda),
+          {
+            verifyLanded: async () => {
+              try {
+                const after = await fetchPosition(row.pda, publicKey);
+                const afterWinning =
+                  row.winner === "yes"
+                    ? after.yes
+                    : row.winner === "no"
+                      ? after.no
+                      : null;
+                return claimLanded(row.winningBalance, afterWinning);
+              } catch {
+                return false;
+              }
+            },
+            onRetry: (attempt, total) =>
+              setNotice({
+                kind: "busy",
+                text: `Claiming… retrying (${attempt} of ${total})…`,
+              }),
+          },
+        );
+        const sig = out.value;
+        if (sig) sigs.push(sig);
         gained += row.winningBalance;
         done += 1;
         // §34 — record each claim for the Activity log below.
-        recordTrade({
-          sig,
-          wallet: publicKey.toBase58(),
-          marketId: row.id,
-          pda: row.pda.toBase58(),
-          kind: "claim",
-          side: row.winner,
-          amountIn: row.winningBalance,
-          amountOut: row.winningBalance,
-          at: Date.now(),
-        });
+        if (sig) {
+          recordTrade({
+            sig,
+            wallet: publicKey.toBase58(),
+            marketId: row.id,
+            pda: row.pda.toBase58(),
+            kind: "claim",
+            side: row.winner,
+            amountIn: row.winningBalance,
+            amountOut: row.winningBalance,
+            at: Date.now(),
+          });
+        }
       } catch {
         // Keep going with the rest; the failed one stays claimable.
       }

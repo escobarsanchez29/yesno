@@ -22,6 +22,7 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useActiveWallet } from "./useActiveWallet";
+import { friendlyErrorMessage } from "./friendlyError";
 import {
   clearConnectError,
   requestConnectWallet,
@@ -105,7 +106,9 @@ export function HeaderWallet() {
       setRefreshedAt(Date.now());
       setTimeout(() => setRefreshedAt(null), 3000);
     } catch (e) {
-      setRefreshError(e instanceof Error ? e.message : "Couldn't refresh — try again.");
+      // §40 — never surface the raw error in the popover (same class
+      // as the §39 click-test claim error): one short plain sentence.
+      setRefreshError(friendlyErrorMessage(e));
     } finally {
       setRefreshing(false);
     }

@@ -42,6 +42,7 @@ import {
   writeBalancePing,
 } from "./balancePing";
 import { createRpcConnection } from "./rpcProxy";
+import { friendlyErrorMessage } from "./friendlyError";
 
 export type BurnerStatus = "loading" | "funding" | "ready" | "error";
 
@@ -310,8 +311,10 @@ class WalletStore {
               }
             : null;
       } catch (e) {
-        this.error =
-          e instanceof Error ? e.message : "Could not read your wallet. Try again.";
+        // §40 — never surface the raw error in the header ("Couldn't
+        // read your wallet: failed to get info about account …"):
+        // one short plain sentence only.
+        this.error = friendlyErrorMessage(e);
         this.status = "error";
       } finally {
         this.backgroundRefreshing = false;

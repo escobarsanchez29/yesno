@@ -49,6 +49,12 @@ import {
   type RoundPageState,
 } from "../../../lib/roundExpired";
 import { tradeLanded } from "../../../lib/tradeOutcome";
+import { friendlyErrorMessage } from "../../../lib/friendlyError";
+import {
+  CLAIM_MAX_ATTEMPTS,
+  claimLanded,
+  claimWithRetries,
+} from "../../../lib/claimRetry";
 import {
   effectiveOutcome,
   getLatchedWinner,
@@ -449,6 +455,13 @@ export default function MarketClient({ id }: { id: string }) {
   // "Updating…" line stays honest while the read is in flight.
   useEffect(() => {
     if (!isRound) return;
+    // §40 — an error from the old round (e.g. a failed claim) must
+    // never linger on the new round: the §39 click-test showed a
+    // "Failed to fetch" claim error still on screen 00:46:43–00:50:24
+    // after the page auto-switched to the new round. Clear error
+    // notices the moment the page switches rounds; ok/busy notices
+    // are untouched (a just-landed claim's success may stay).
+    setNotice((prev) => (prev && prev.kind === "err" ? null : prev));
     setView(null);
     setPosition(null);
     setPrevView(null);
@@ -886,13 +899,54 @@ export default function MarketClient({ id }: { id: string }) {
     okText?: string,
     expectedUsdc?: number | null,
     verify?: () => Promise<{ landed: boolean; okText?: string }>,
+    // §40 — claim path only (doClaim): retry transient sends with
+    // backoff (lib/claimRetry.ts) instead of failing on the first
+    // RPC blip. Buys/sells/redeems pass nothing here — their sends
+    // are never retried blindly; the `verify` callback above is
+    // their only landed-check. onRetry updates the busy notice so
+    // the user sees the retries happening ("Claiming… retrying").
+    retry?: {
+      maxAttempts?: number;
+      delaysMs?: number[];
+      isRetryable?: (e: unknown) => boolean;
+      onRetry?: (attempt: number, maxAttempts: number) => void;
+    },
   ): Promise<{ sig: string | null; balances: import("../../../lib/burner").Balances | null; balanceConfirmed: boolean } | null> {
     if (!client) return null;
     setBusy(true);
     setNotice({ kind: "busy", text: "Waiting for the network…" });
     let sig: string | null = null;
     try {
-      sig = await fn();
+      if (retry) {
+        // §40 — the §39 click-test needed 5 manual claim attempts
+        // ("Failed to fetch" 2×, then a raw error) before the 5th
+        // succeeded. claimWithRetries re-sends transient failures
+        // itself, and checks on-chain before every retry that the
+        // claim did not already land while confirming — a retry can
+        // never double-claim. It throws only after every attempt
+        // failed AND the claim is verified not landed, so the catch
+        // below still runs its verify + friendly error.
+        const out = await claimWithRetries(fn, {
+          maxAttempts: retry.maxAttempts ?? CLAIM_MAX_ATTEMPTS,
+          delaysMs: retry.delaysMs,
+          isRetryable: retry.isRetryable,
+          verifyLanded: async () => {
+            if (!verify) return false;
+            try {
+              return (await verify()).landed;
+            } catch {
+              return false;
+            }
+          },
+          onRetry: (attempt, total) => retry.onRetry?.(attempt, total),
+        });
+        // Landed, with a signature — or verified-landed without one
+        // (the send threw after the tx confirmed). Either way the
+        // payout is real; the success path below reports it.
+        sig = out.value;
+      } else {
+        sig = await fn();
+      }
     } catch (e) {
       if (verify) {
         try {
@@ -914,18 +968,23 @@ export default function MarketClient({ id }: { id: string }) {
         setBusy(false);
         return null;
       }
+      // §40 — never surface the raw error: the §39 click-test
+      // showed "failed to get info about account 38G3…: TypeError:
+      // Failed to fetch" to the user. friendlyErrorMessage maps
+      // every failure to one short plain sentence (no addresses, no
+      // "TypeError"/"Error" names, no stack text).
       setNotice({
         kind: "err",
-        text: e instanceof Error ? e.message : "Something went wrong. Try again.",
+        text: friendlyErrorMessage(e),
       });
       setBusy(false);
       return null;
     }
     // The swap landed — say so FIRST, before any balance read.
-    if (okText) setNotice({ kind: "ok", text: okText, sig });
+    if (okText) setNotice({ kind: "ok", text: okText, sig: sig ?? undefined });
     const r = await refreshAfterTrade(expectedUsdc);
     if (okText && !r.confirmed) {
-      setNotice({ kind: "ok", text: `${okText} (${BALANCE_NOTE})`, sig });
+      setNotice({ kind: "ok", text: `${okText} (${BALANCE_NOTE})`, sig: sig ?? undefined });
     }
     setBusy(false);
     return { sig, balances: r.balances, balanceConfirmed: r.confirmed };
@@ -1189,11 +1248,44 @@ export default function MarketClient({ id }: { id: string }) {
   const doClaim = async () => {
     if (!client || !publicKey || !pda) return;
     const usdcBefore = balances?.usdc ?? 0;
+    const winningBefore = winningBalance ?? 0;
+    const winnerSide = winner;
     const res = await run(
       () => client.send.claimWinnings(pda),
       `Claimed! Your ${winner?.toUpperCase()} shares paid 1 coin each.`,
       // A claim pays exactly the winning balance (1 share = 1 coin).
       usdcBefore + (winningBalance ?? 0),
+      // §40 — if the claim call throws, check whether it landed
+      // anyway before any error is shown (same §29 case as a buy:
+      // the tx may have confirmed while the RPC was not answering).
+      // Never throws: an unreadable position counts as "not
+      // verified", and run() then shows the careful error.
+      async () => {
+        try {
+          const after = await fetchPosition(pda, publicKey);
+          const afterWinning =
+            winnerSide === "yes" ? after.yes : winnerSide === "no" ? after.no : null;
+          return {
+            landed: claimLanded(winningBefore, afterWinning),
+            okText: `Claimed! Your ${winnerSide?.toUpperCase()} shares paid 1 coin each.`,
+          };
+        } catch {
+          return { landed: false };
+        }
+      },
+      // §40 — retry transient claim sends with backoff (the §39
+      // click-test needed 5 manual attempts in a flaky-RPC window):
+      // run() re-sends through claimWithRetries, which verifies
+      // on-chain before every retry that the claim did not already
+      // land — a retry can never double-claim. The busy notice
+      // shows the retries honestly while they run.
+      {
+        onRetry: (attempt, total) =>
+          setNotice({
+            kind: "busy",
+            text: `Claiming… retrying (${attempt} of ${total})…`,
+          }),
+      },
     );
     // §34 — record the claim for the Activity log (/positions).
     if (res?.sig) {
