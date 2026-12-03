@@ -10,7 +10,7 @@
  * (coins AND SOL for fees), not on the faucet succeeding.
  */
 import { useEffect, useState } from "react";
-import type { BurnerWallet } from "./useBurnerWallet";
+import type { ActiveWallet } from "./useActiveWallet";
 
 /** Tick so the faucet countdown counts down while the page is open. */
 function useNow(intervalMs = 5_000): number {
@@ -39,7 +39,7 @@ function countdownText(retryAt: number | null, now: number): string | null {
  * - no coins at all: the wallet is empty until the faucet allows a retry.
  * - faucet resting but the wallet can still trade: just a heads-up.
  */
-export function FundingNote({ wallet }: { wallet: BurnerWallet }) {
+export function FundingNote({ wallet }: { wallet: ActiveWallet }) {
   const now = useNow();
   const { balances, fundNotice, drip, canTrade, status, retryFunding } = wallet;
   const [retrying, setRetrying] = useState(false);
@@ -47,6 +47,38 @@ export function FundingNote({ wallet }: { wallet: BurnerWallet }) {
   // The faucet-resting note is only relevant when the wallet CANNOT trade.
   // Once the balance is enough, it is noise — hide it entirely (§17.5).
   if (canTrade) return null;
+  // §34 — a CONNECTED wallet never gets the burner funding story (no
+  // SOL drip for it, no faucet cooldown for it): its note is about its
+  // own balances, and "Try again" claims the faucet for ITS address.
+  if (wallet.source === "external") {
+    const usdc = balances?.usdc ?? 0;
+    const sol = balances?.sol ?? 0;
+    const text =
+      usdc > 0 && sol <= 0
+        ? `You have ${usdc.toFixed(0)} play coins, but no SOL to pay the network fee on a trade — every Solana transaction needs a little SOL. Paste the address above into faucet.solana.com for free devnet SOL.`
+        : "Your connected wallet has no play coins yet — tap the button below to get 1,000 free coins from the faucet.";
+    return (
+      <div className="notice">
+        <p>{text}</p>
+        <p>
+          <button
+            className="chip"
+            onClick={async () => {
+              setRetrying(true);
+              try {
+                await retryFunding();
+              } finally {
+                setRetrying(false);
+              }
+            }}
+            disabled={retrying || status === "funding"}
+          >
+            {retrying || status === "funding" ? "Trying…" : "Get 1,000 free coins"}
+          </button>
+        </p>
+      </div>
+    );
+  }
   if (!fundNotice && !dripFailed) return null;
   const usdc = balances?.usdc ?? 0;
   const sol = balances?.sol ?? 0;
@@ -104,7 +136,7 @@ export function WalletBox({
   wallet,
   compact = false,
 }: {
-  wallet: BurnerWallet;
+  wallet: ActiveWallet;
   compact?: boolean;
 }) {
   const {
@@ -178,9 +210,19 @@ export function WalletBox({
         {sol === null ? "…" : `${sol.toFixed(3)} SOL for fees`}
       </p>
       <p className="small">
-        Wallet <span className="mono">{address}</span> — made in your browser,
-        no sign-up, no install. It starts with 1,000 free play coins; the
-        free faucet tops it up when you run low.
+        {wallet.source === "external" ? (
+          <>
+            Wallet <span className="mono">{address}</span> — connected with{" "}
+            {wallet.walletName ?? "your wallet"}. Trades sign in your wallet,
+            devnet only, play money.
+          </>
+        ) : (
+          <>
+            Wallet <span className="mono">{address}</span> — made in your browser,
+            no sign-up, no install. It starts with 1,000 free play coins; the
+            free faucet tops it up when you run low.
+          </>
+        )}
       </p>
       <FundingNote wallet={wallet} />
       {status === "error" && (

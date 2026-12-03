@@ -4,6 +4,7 @@ import Link from "next/link";
 import "./globals.css";
 import { Logo } from "../lib/Logo";
 import { HeaderWallet } from "../lib/HeaderWallet";
+import { WalletAdapterMount } from "../lib/WalletAdapterMount";
 
 /**
  * Typography: Inter for body (clear, neutral, mobile-legible) + Sora for
@@ -37,6 +38,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="en">
       <body className={`${inter.className} ${sora.variable}`}>
+        {/* §34 — the wallet-adapter providers (Phantom / Solflare) mount
+            client-only, outside the page content, so the static export's
+            server render never touches wallet code. */}
+        <WalletAdapterMount />
         <div className="wrap">
           <header className="top">
             <Link className="logo-link" href="/" aria-label="YesNo — home">
@@ -44,6 +49,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </Link>
             <nav className="topnav">
               <Link href="/positions">My positions</Link>
+              <Link href="/settings">Settings</Link>
               <HeaderWallet />
             </nav>
           </header>

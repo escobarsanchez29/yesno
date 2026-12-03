@@ -1,29 +1,40 @@
+// Sticky-header wallet pill: short address + live play-coin balance.
+//
+// §19 finding #6: the pill SHOWS the wallet, so clicking it must open
+// the WALLET — a popover with the full address + copy button, coin +
+// SOL balances, faucet/drip status and a Refresh button. It used to be
+// a link to /positions, which confused everyone (the pill says
+// "wallet", the click went to "positions"). "My positions" stays a
+// separate nav link (app/layout.tsx) and still works.
+//
+// §34 — the pill shows the ACTIVE wallet: the play (burner) wallet by
+// default, or a connected Phantom / Solflare wallet. The header also
+// has a "Connect wallet" button (plus the same button in the popover,
+// for narrow screens where the header button hides) that opens the
+// wallet modal. Disconnecting returns to the play wallet. "Settings"
+// is linked from the popover too, so it stays reachable at 390px
+// where the header nav links hide.
+//
+// A green dot means the wallet can trade right now.
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useBurnerWallet } from "./useBurnerWallet";
+import Link from "next/link";
+import { useActiveWallet } from "./useActiveWallet";
+import { requestConnectWallet } from "./externalWallet";
 
-/**
- * Sticky-header wallet pill: short address + live play-coin balance.
- *
- * §19 finding #6: the pill SHOWS the wallet, so clicking it must open the
- * WALLET — a popover with the full address + copy button, coin + SOL
- * balances, faucet/drip status and a Refresh button. It used to be a link
- * to /positions, which confused everyone (the pill says "wallet", the
- * click went to "positions"). "My positions" stays a separate nav link
- * (app/layout.tsx) and still works.
- *
- * A green dot means the wallet can trade right now.
- */
 export function HeaderWallet() {
-  const wallet = useBurnerWallet();
-  const { publicKey, balances, canTrade, status, error, fundNotice, drip, refresh } =
+  const wallet = useActiveWallet();
+  const { publicKey, balances, canTrade, status, error, fundNotice, drip, refresh, source, walletName } =
     wallet;
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshedAt, setRefreshedAt] = useState<number | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [funding, setFunding] = useState(false);
+  const [fundedMsg, setFundedMsg] = useState<string | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   // Close on outside click / Escape.
@@ -84,28 +95,59 @@ export function HeaderWallet() {
     }
   };
 
+  const onConnect = () => {
+    setConnecting(true);
+    requestConnectWallet();
+    // The modal opens from the bridge; this button just asked for it.
+    // Reset the label after a moment so a later click still works.
+    setTimeout(() => setConnecting(false), 2000);
+  };
+
+  const onDisconnect = async () => {
+    await wallet.disconnectExternal();
+    setOpen(false);
+  };
+
+  const onGetCoins = async () => {
+    setFunding(true);
+    setFundedMsg(null);
+    try {
+      await wallet.retryFunding();
+      setFundedMsg("Asked the faucet for 1,000 free coins — see your balance above for the result.");
+    } finally {
+      setFunding(false);
+    }
+  };
+
   // One honest status line: an RPC failure, a faucet refusal, a failed SOL
   // drip, or ready to trade — never a bare error that hides the wallet.
   const statusLine =
-    status === "error"
-      ? `Couldn't read your wallet: ${error ?? "unknown error"}`
-      : !canTrade && fundNotice
-        ? fundNotice.message
-        : drip?.attempted && !drip.ok
-          ? `The free SOL drip didn't go through (${drip.reason ?? "try again"}).`
-          : canTrade
-            ? "Ready to trade. Play money only — no real value."
-            : "Setting up your free play wallet…";
+    source === "external"
+      ? `Connected with ${walletName ?? "your wallet"} — trades sign in your wallet, one approval per trade. Play money only, devnet only.`
+      : status === "error"
+        ? `Couldn't read your wallet: ${error ?? "unknown error"}`
+        : !canTrade && fundNotice
+          ? fundNotice.message
+          : drip?.attempted && !drip.ok
+            ? `The free SOL drip didn't go through (${drip.reason ?? "try again"}).`
+            : canTrade
+              ? "Ready to trade. Play money only — no real value."
+              : "Setting up your free play wallet…";
 
   return (
     <div className="wallet-wrap" ref={wrapRef}>
+      {source === "burner" && (
+        <button type="button" className="chip connect-btn" onClick={onConnect}>
+          {connecting ? "Opening…" : "Connect wallet"}
+        </button>
+      )}
       <button
         type="button"
         className="wallet-pill"
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => setOpen((o) => !o)}
-        title="Your play wallet"
+        title={source === "external" ? `Connected with ${walletName ?? "your wallet"}` : "Your play wallet"}
       >
         <span className={`dot ${canTrade ? "dot-live" : "dot-loading"}`} />
         <span className="mono">
@@ -114,9 +156,11 @@ export function HeaderWallet() {
         <strong>{balances?.usdc?.toFixed(1) ?? "…"} coins</strong>
       </button>
       {open && (
-        <div className="wallet-pop" role="dialog" aria-label="Your play wallet">
+        <div className="wallet-pop" role="dialog" aria-label="Your wallet">
           <p className="small" style={{ marginTop: 0 }}>
-            Your play wallet
+            {source === "external"
+              ? `Connected with ${walletName ?? "your wallet"}`
+              : "Your play wallet"}
           </p>
           <p className="mono">{addr}</p>
           <p>
@@ -142,6 +186,36 @@ export function HeaderWallet() {
             </button>{" "}
             {refreshedAt !== null && <span>✓ Balance updated just now</span>}
             {refreshError && <span className="error">{refreshError}</span>}
+          </p>
+          {source === "external" ? (
+            <>
+              {(balances?.usdc ?? 0) < 10 && (
+                <p>
+                  <button type="button" className="chip" onClick={onGetCoins} disabled={funding}>
+                    {funding ? "Asking…" : "Get 1,000 free coins"}
+                  </button>
+                  {fundedMsg && <span className="small"> {fundedMsg}</span>}
+                </p>
+              )}
+              <p>
+                <button type="button" className="chip" onClick={onDisconnect}>
+                  Switch to play wallet
+                </button>{" "}
+                <span className="small">Disconnects {walletName ?? "your wallet"}.</span>
+              </p>
+            </>
+          ) : (
+            <p>
+              <button type="button" className="chip" onClick={onConnect}>
+                {connecting ? "Opening…" : "Connect wallet"}
+              </button>{" "}
+              <span className="small">Phantom or Solflare, devnet only.</span>
+            </p>
+          )}
+          <p className="small">
+            <Link href="/settings" onClick={() => setOpen(false)}>
+              Settings →
+            </Link>
           </p>
         </div>
       )}

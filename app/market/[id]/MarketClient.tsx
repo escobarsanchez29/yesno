@@ -5,7 +5,10 @@ import { notFound } from "next/navigation";
 import Link from "next/link";
 import { PublicKey } from "@solana/web3.js";
 import type { SwapDirection } from "@pm-amm/sdk";
-import { useBurnerWallet } from "../../../lib/useBurnerWallet";
+import { useActiveWallet } from "../../../lib/useActiveWallet";
+import { useSettings } from "../../../lib/settings";
+import { checkAmount, toRawCoins } from "../../../lib/tradeAmount";
+import { recordTrade } from "../../../lib/tradeLog";
 import { FundingNote } from "../../../lib/WalletBox";
 import { getMarket } from "../../../lib/markets";
 import { catClass } from "../../../lib/categoryStyle";
@@ -118,7 +121,10 @@ function PriceChart({ points, current }: { points: PricePoint[]; current: number
 
 export default function MarketClient({ id }: { id: string }) {
   const curated = getMarket(id);
-  const wallet = useBurnerWallet();
+  const wallet = useActiveWallet();
+  // §34 — settings: slippage guards every trade's minOutput, the
+  // default amount seeds the ticket, requireConfirm adds a second tap.
+  const { settings } = useSettings();
   const { client, publicKey, balances, status, error, canTrade, retryFunding, refresh, refreshExpecting, connection, backgroundRefreshing, fundingStep } = wallet;
   // §26 — 1-second clock for the countdown (see the chip below): the
   // countdown must tick every second from the fixed end time, not only
@@ -142,7 +148,21 @@ export default function MarketClient({ id }: { id: string }) {
   const [position, setPosition] = useState<Position | null>(null);
   const [points, setPoints] = useState<PricePoint[]>([]);
   const [side, setSide] = useState<TradeSide>("yes");
-  const [amount, setAmount] = useState(10);
+  // §34 — the amount is TEXT in the input (so "7." stays typed while
+  // the user types) and a NUMBER everywhere else. Chips write the
+  // text; typing overrides the chips; the preview, fee and Buy button
+  // all read the parsed number, so they follow the typed value live.
+  // The initial value is the default-trade-amount setting.
+  const [amountText, setAmountText] = useState(() => String(settings.defaultAmount));
+  // Confirm toggle (§34b): the Buy button arms on the first tap and
+  // sends on the second. Disarmed whenever the trade changes.
+  const [confirmArmed, setConfirmArmed] = useState(false);
+  useEffect(() => {
+    setConfirmArmed(false);
+  }, [side, amountText]);
+  /** Parsed amount + inline validation against the live balance. */
+  const amountCheck = checkAmount(amountText, balances?.usdc ?? null);
+  const amountValue = amountCheck.value;
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
   // Chart range (§20 finding #6): filters the locally recorded points by
@@ -363,18 +383,23 @@ export default function MarketClient({ id }: { id: string }) {
   // visit the cached state quotes instead (§21 item 7) so Buy works
   // from the first paint — the trade itself still re-quotes fresh
   // before sending, so the cached price is only a first-paint hint.
+  // §34 — fractional coins work: the raw amount is floored to whole
+  // 6-dp units (7.5 coins = 7,500,000), and the preview uses the same
+  // floored value the swap sends, so preview and execution agree.
   const quote = useMemo(() => {
     const s = view?.state ?? cached;
     if (!s || s.resolved || s.expired) return null;
+    if (amountValue === null) return null;
     try {
       const dir: SwapDirection = side === "yes" ? "usdcToYes" : "usdcToNo";
+      const raw = toRawCoins(amountValue);
       return view
-        ? quoteSwap(view.account, dir, amount * 1_000_000)
-        : quoteSwapFromState(cached!, dir, amount * 1_000_000);
+        ? quoteSwap(view.account, dir, raw)
+        : quoteSwapFromState(cached!, dir, raw);
     } catch {
       return null;
     }
-  }, [view, cached, side, amount]);
+  }, [view, cached, side, amountValue]);
 
   const sellQuote = useCallback(
     (s: TradeSide) => {
@@ -398,15 +423,17 @@ export default function MarketClient({ id }: { id: string }) {
   const postPrice = useMemo(() => {
     const s = view?.state ?? cached;
     if (!s || s.resolved || s.expired) return null;
+    if (amountValue === null) return null;
     try {
       const dir: SwapDirection = side === "yes" ? "usdcToYes" : "usdcToNo";
+      const raw = toRawCoins(amountValue);
       return view
-        ? postTradePrice(view.account, dir, amount * 1_000_000)
-        : postTradePriceFromState(cached!, dir, amount * 1_000_000);
+        ? postTradePrice(view.account, dir, raw)
+        : postTradePriceFromState(cached!, dir, raw);
     } catch {
       return null;
     }
-  }, [view, cached, side, amount]);
+  }, [view, cached, side, amountValue]);
 
   // Chart range (§20 finding #6, fixed §21 item 0): the recorded points
   // are filtered by age. The data is local (recorded while you watch,
@@ -535,7 +562,7 @@ export default function MarketClient({ id }: { id: string }) {
   // buying at 69% pays ~1.4x if it wins. And "To win", the one number a
   // beginner reads, in large green type.
   const toWin = quote ? quote.out / 1_000_000 : null;
-  const multiplier = toWin !== null && amount > 0 ? toWin / amount : null;
+  const multiplier = toWin !== null && amountValue !== null && amountValue > 0 ? toWin / amountValue : null;
   // The ticket is the Buy target for the sticky mobile bar.
   const scrollToTicket = () => {
     document.getElementById("trade-ticket")?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -654,6 +681,10 @@ export default function MarketClient({ id }: { id: string }) {
 
   const doBuy = async () => {
     if (!client || !quote || !canTrade || !publicKey || !pda || busy) return;
+    // §34 — a typed amount that does not parse (or is over balance)
+    // has no quote, so this guard is belt and braces; the inline
+    // error under the input is what the user actually sees.
+    if (amountValue === null) return;
     const dir: SwapDirection = side === "yes" ? "usdcToYes" : "usdcToNo";
     // Re-quote from a FRESH on-chain read right before sending (§19
     // finding #3): the preview and the execution use the exact same
@@ -668,11 +699,11 @@ export default function MarketClient({ id }: { id: string }) {
       const [v] = await fetchMarketViews([pda]);
       if (v) {
         setView(v);
-        freshQuote = quoteSwap(v.account, dir, amount * 1_000_000);
+        freshQuote = quoteSwap(v.account, dir, toRawCoins(amountValue));
       }
     } catch {
       // Fresh read failed (RPC) — fall back to the displayed quote; the
-      // 1% slippage guard still protects the trade.
+      // slippage guard (settings) still protects the trade.
     }
     const usdcBefore = balances?.usdc ?? 0;
     // Snapshot the position BEFORE the trade: the verify callback
@@ -683,10 +714,12 @@ export default function MarketClient({ id }: { id: string }) {
     // be taken here, before sending).
     const posBefore = position ? { yes: position.yes, no: position.no } : { yes: 0, no: 0 };
     const res = await run(
-      () => client.send.swap(pda, dir, amount * 1_000_000, minOutput(freshQuote)),
+      // §34 — the slippage guard comes from settings, and the raw
+      // amount is floored to whole 6-dp units (fractional coins work).
+      () => client.send.swap(pda, dir, toRawCoins(amountValue), minOutput(freshQuote, settings.slippageBps)),
       undefined,
-      // A buy spends exactly `amount` mUSDC (the 2% fee is inside it).
-      usdcBefore - amount,
+      // A buy spends exactly `amountValue` mUSDC (the 2% fee is inside it).
+      usdcBefore - amountValue,
       // §29 — if the swap call throws, check whether the trade already
       // landed on-chain before any error is shown (a blind retry would
       // double-buy). Never throws: an unreadable position counts as
@@ -714,18 +747,54 @@ export default function MarketClient({ id }: { id: string }) {
     try {
       const pos = await fetchPosition(pda, publicKey);
       const held = side === "yes" ? pos.yes : pos.no;
+      // §34 — record the trade for the Activity log (/positions).
+      recordTrade({
+        sig,
+        wallet: publicKey.toBase58(),
+        marketId: id,
+        pda: pda.toBase58(),
+        kind: "buy",
+        side,
+        amountIn: amountValue,
+        amountOut: Math.max(0, held - (side === "yes" ? posBefore.yes : posBefore.no)),
+        at: Date.now(),
+      });
       setNotice({
         kind: "ok",
         text: `Bought ${side.toUpperCase()}! You now own ${held.toFixed(1)} ${side.toUpperCase()} shares.${res.balanceConfirmed ? "" : ` (${BALANCE_NOTE})`}`,
         sig,
       });
     } catch {
+      recordTrade({
+        sig,
+        wallet: publicKey.toBase58(),
+        marketId: id,
+        pda: pda.toBase58(),
+        kind: "buy",
+        side,
+        amountIn: amountValue,
+        amountOut: freshQuote.out / 1_000_000,
+        at: Date.now(),
+      });
       setNotice({
         kind: "ok",
         text: `Bought ${side.toUpperCase()}! Your new position is below.${res.balanceConfirmed ? "" : ` (${BALANCE_NOTE})`}`,
         sig,
       });
     }
+  };
+
+  // §34 — the confirm toggle: with requireConfirm on, the first tap
+  // arms the button ("Tap again to confirm") and only the second tap
+  // sends. Changing the side or the amount disarms it (see the effect
+  // by the amount state).
+  const onBuyClick = () => {
+    if (settings.requireConfirm && !confirmArmed) {
+      setConfirmArmed(true);
+      return;
+    }
+    setConfirmArmed(false);
+    void doBuy();
   };
 
   const doSell = async (s: TradeSide) => {
@@ -760,10 +829,11 @@ export default function MarketClient({ id }: { id: string }) {
           pda,
           dir,
           Math.floor(sell.held * 1_000_000),
-          minOutput(sell.q),
+          // §34 — the slippage guard comes from settings.
+          minOutput(sell.q, settings.slippageBps),
         ),
       undefined,
-      // A sell should land about the quoted amount (within the 1%
+      // A sell should land about the quoted amount (within the
       // slippage guard) — refreshExpecting verifies the read (§26).
       usdcBefore + sell.q.out / 1_000_000,
     );
@@ -773,8 +843,22 @@ export default function MarketClient({ id }: { id: string }) {
     // balances run() returns — no extra read that could race). run()
     // only returns balances when the read confirmed the expected
     // amount (§29), so `gained` here is real, never a stale 0.00.
+    const gained = res.balances
+      ? res.balances.usdc - usdcBefore
+      : sell.q.out / 1_000_000;
+    // §34 — record the trade for the Activity log (/positions).
+    recordTrade({
+      sig,
+      wallet: publicKey.toBase58(),
+      marketId: id,
+      pda: pda.toBase58(),
+      kind: "sell",
+      side: s,
+      amountIn: gained,
+      amountOut: sell.held,
+      at: Date.now(),
+    });
     if (res.balances) {
-      const gained = res.balances.usdc - usdcBefore;
       setNotice({
         kind: "ok",
         text: `Sold all your ${s.toUpperCase()} for ${gained.toFixed(2)} coins.`,
@@ -789,27 +873,55 @@ export default function MarketClient({ id }: { id: string }) {
     }
   };
 
-  const doClaim = () => {
-    if (!client) return;
+  const doClaim = async () => {
+    if (!client || !publicKey || !pda) return;
     const usdcBefore = balances?.usdc ?? 0;
-    run(
+    const res = await run(
       () => client.send.claimWinnings(pda),
       `Claimed! Your ${winner?.toUpperCase()} shares paid 1 coin each.`,
       // A claim pays exactly the winning balance (1 share = 1 coin).
       usdcBefore + (winningBalance ?? 0),
     );
+    // §34 — record the claim for the Activity log (/positions).
+    if (res?.sig) {
+      recordTrade({
+        sig: res.sig,
+        wallet: publicKey.toBase58(),
+        marketId: id,
+        pda: pda.toBase58(),
+        kind: "claim",
+        side: winner,
+        amountIn: winningBalance,
+        amountOut: winningBalance,
+        at: Date.now(),
+      });
+    }
   };
 
-  const doRedeemPair = () => {
-    if (!client || pairRedeemable <= 0) return;
+  const doRedeemPair = async () => {
+    if (!client || pairRedeemable <= 0 || !publicKey || !pda) return;
     const usdcBefore = balances?.usdc ?? 0;
-    run(
+    const res = await run(
       () =>
         client.send.redeemPair(pda, Math.floor(pairRedeemable * 1_000_000)),
       `Redeemed ${pairRedeemable.toFixed(1)} YES+NO pairs for ${pairRedeemable.toFixed(1)} coins. A pair always pays 1 coin, whichever side wins.`,
       // A pair always pays exactly 1 coin.
       usdcBefore + pairRedeemable,
     );
+    // §34 — record the redeem for the Activity log (/positions).
+    if (res?.sig) {
+      recordTrade({
+        sig: res.sig,
+        wallet: publicKey.toBase58(),
+        marketId: id,
+        pda: pda.toBase58(),
+        kind: "redeem",
+        side: null,
+        amountIn: pairRedeemable,
+        amountOut: pairRedeemable,
+        at: Date.now(),
+      });
+    }
   };
 
   return (
@@ -948,13 +1060,21 @@ export default function MarketClient({ id }: { id: string }) {
               NO
             </button>
           </div>
-          <p className="small">How many play coins?</p>
+          {/* §34 — manual amount: type any number of coins (7.5 works),
+              or tap a chip to fill the input. Typing overrides the
+              chips; the preview, fee and Buy button all read the typed
+              value live. inputMode="decimal" brings the numeric
+              keyboard on phones. */}
+          <p className="small" style={{ marginBottom: 4 }}>
+            <label htmlFor="trade-amount">How many play coins?</label>
+          </p>
           <div className="amount-row">
             {AMOUNTS.map((a) => (
               <button
                 key={a}
-                className={`chip${amount === a ? " on" : ""}`}
-                onClick={() => setAmount(a)}
+                type="button"
+                className={`chip${amountValue === a ? " on" : ""}`}
+                onClick={() => setAmountText(String(a))}
               >
                 {a}
               </button>
@@ -963,6 +1083,27 @@ export default function MarketClient({ id }: { id: string }) {
               Balance: {balances?.usdc?.toFixed(1) ?? "…"} coins
             </span>
           </div>
+          <div className="input-row">
+            <input
+              id="trade-amount"
+              className="text-input amount-input"
+              type="text"
+              inputMode="decimal"
+              autoComplete="off"
+              placeholder={String(settings.defaultAmount)}
+              value={amountText}
+              onChange={(e) => setAmountText(e.target.value)}
+              aria-label="Amount in play coins"
+              aria-invalid={amountCheck.error !== null}
+              aria-describedby={amountCheck.error ? "amount-error" : undefined}
+            />
+            <span className="small">coins</span>
+          </div>
+          {amountCheck.error && (
+            <p className="error" id="amount-error" role="alert">
+              {amountCheck.error}
+            </p>
+          )}
           {quote && (
             <>
               {/* ADOPT #2 — "To win", live as the amount changes, in
@@ -978,11 +1119,15 @@ export default function MarketClient({ id }: { id: string }) {
               <div className="quote">
                 <div>
                   <span>You pay</span>
-                  <span>{amount} coins</span>
+                  <span>{amountValue} coins</span>
                 </div>
                 <div>
                   <span>You get about</span>
                   <span>{(quote.out / 1_000_000).toFixed(1)} {side.toUpperCase()} shares</span>
+                </div>
+                <div>
+                  <span>You get at least ({(settings.slippageBps / 100).toFixed(settings.slippageBps % 100 === 0 ? 0 : 1)}% slippage)</span>
+                  <span>{(minOutput(quote, settings.slippageBps) / 1_000_000).toFixed(1)} {side.toUpperCase()} shares</span>
                 </div>
                 <div>
                   <span>If {side.toUpperCase()} wins, you get</span>
@@ -990,7 +1135,7 @@ export default function MarketClient({ id }: { id: string }) {
                 </div>
                 <div>
                   <span>If {side.toUpperCase()} loses, you lose</span>
-                  <span>{amount} coins</span>
+                  <span>{amountValue} coins</span>
                 </div>
                 <div>
                   <span>Fee (2%, shared with the market creator)</span>
@@ -1006,9 +1151,9 @@ export default function MarketClient({ id }: { id: string }) {
                 )}
               </div>
               <p className="small">
-                In plain words: {amount} coins turn into about{" "}
+                In plain words: {amountValue} coins turn into about{" "}
                 {(quote.out / 1_000_000).toFixed(1)} if {side.toUpperCase()} wins.
-                If it loses, those {amount} coins are gone — that is the most
+                If it loses, those {amountValue} coins are gone — that is the most
                 you can lose.
                 {postPrice !== null && movePts !== null && (
                   <>
@@ -1026,29 +1171,35 @@ export default function MarketClient({ id }: { id: string }) {
           )}
           <button
             className={`cta ${side === "yes" ? "green" : "red"}`}
-            onClick={doBuy}
-            disabled={busy || !canTrade || !quote || (balances?.usdc ?? 0) < amount}
+            onClick={onBuyClick}
+            disabled={busy || !canTrade || !quote || amountCheck.error !== null}
           >
-            {busy ? "Working…" : `Buy ${side.toUpperCase()} for ${amount} coins`}
+            {busy
+              ? "Working…"
+              : confirmArmed
+                ? `Tap again to confirm — buy ${side.toUpperCase()} for ${amountValue} coins`
+                : amountValue !== null
+                  ? `Buy ${side.toUpperCase()} for ${amountValue} coins`
+                  : `Buy ${side.toUpperCase()}`}
           </button>
+          {/* §34 — the confirm toggle's second tap, stated plainly. */}
+          {confirmArmed && !busy && (
+            <p className="small">
+              Tap Buy again to send this trade — {amountValue} coins for{" "}
+              {side.toUpperCase()}. Change the side or the amount to cancel.
+            </p>
+          )}
           {/* Buy is also disabled while the first live price has not arrived
               yet — say so, instead of leaving a dead button (§20 finding
               #8). The quote only exists once the market is read (live, or
-              from the last cached view on a return visit). */}
-          {!quote && !resolved && !expired && (
+              from the last cached view on a return visit). The amount
+              error above explains an invalid amount, so this line only
+              shows when the amount itself is fine. */}
+          {!quote && !resolved && !expired && amountCheck.error === null && (
             <p className="small">
               Reading the live price from Solana devnet — usually a few
               seconds on your first visit, while your free wallet is set
               up. The Buy button appears as soon as the price arrives.
-            </p>
-          )}
-          {/* A disabled Buy with no reason is a dead button (DO NOT COPY
-              #22). If the balance is short, say so and point at the fix. */}
-          {quote && balances !== null && balances.usdc < amount && (
-            <p className="small">
-              Your balance is {balances.usdc.toFixed(1)} coins — less than{" "}
-              {amount}. Pick a smaller amount, or get more free coins from
-              the faucet on the home page.
             </p>
           )}
           {/* §20 finding #8: "Setting up…" only when NO balance is known

@@ -1,34 +1,57 @@
 "use client";
 
 /**
- * YesNo brand logo v2 (Nozi, 2 Dec 02:56) — a DYNAMIC, PREMIUM mark, not a
- * literal/template icon.
+ * YesNo brand logo v3 (§34 Part 2, 3 Dec 2026) — a modern "duality tile",
+ * replacing the v2 glossy split-coin. Nozi's verdict on v2: the coin read
+ * as tacky ("norak") — the big gloss ellipse + coin rim looked like a
+ * cheap 3D render, not a premium mark.
  *
- * The mark is one glossy 3D coin split by an S-curve — the curve is the
- * market itself, rising on one side and falling on the other, YES (soft
- * emerald) on the LEFT of the curve and NO (soft rose) on the RIGHT, with
- * a white gloss highlight sweeping the top and a soft rim at the bottom
- * for depth. At 24px and up a white check sits on the emerald (YES) half
- * and a white cross on the rose (NO) half — never the other way round
- * (§19: the v2 mark shipped with the halves flipped, check on rose and
- * cross on emerald). Below 24px (the 16px favicon) the coin + S-split +
- * gloss alone carry the brand, so the mark stays legible at every size.
- * Colours are the SOFT tints of the v2 palette (emerald-300→400,
- * rose-300→400), not the saturated site tokens — the logo must read
- * pastel/calm like the rest of the page (§19).
- * "Yes" emerald + "No" rose, tight tracking, fused into one lockup with
- * the mark (same baseline rhythm, no gap between the two halves of the
- * word — "YesNo" reads as one brand).
+ * Construction (48×48 viewBox, one squircle tile):
+ * - Tile: rounded squircle, corner radius 13, inset 4 (path `M17 4 H31
+ *   Q44 4 44 17 V31 Q44 44 31 44 H17 Q4 44 4 31 V17 Q4 4 17 4 Z`).
+ * - Split: the tile is YES (soft emerald #6ee7b7→#34d399) on the LEFT and
+ *   NO (soft rose #fda4af→#fb7185) on the RIGHT, divided by a DIAGONAL
+ *   seam slanting from (27,4) to (21,44) — the slant is the only motion
+ *   in the mark, a rising/falling market in one line. A crisp 2px white
+ *   seam stroke sits on the diagonal. Never flip the halves: emerald
+ *   left, rose right.
+ * - Depth WITHOUT gloss: a flat top sheen (white 0.22→0 linear gradient
+ *   over the top 40%, clipped to the tile) + a faint bottom shade
+ *   (ink 0→0.10 over the bottom 25%) + a 1px white rim. No ellipse
+ *   highlight, no coin rim, no drop shadow inside the SVG — the page
+ *   gives the mark one soft CSS drop-shadow instead (.logo-brand svg).
+ * - Glyphs at size >= 24: a white check on the emerald half
+ *   (M11 24.5 L15.5 28.5 L21 20.5) and a white cross on the rose half
+ *   (M30 19.5 L38 28.5 M38 19.5 L30 28.5), stroke 3.2, round caps.
+ *   The seam at y=24 is x=24, so the check (max x 21) stays on emerald
+ *   and the cross (min x 30) stays on rose. Below 24px (the 16px
+ *   favicon) the two-tone tile + diagonal seam alone carry the brand.
+ * - Wordmark: Sora ExtraBold, tight tracking, "Yes" emerald #10b981 +
+ *   "No" rose #fb7185, fused into one lockup with the mark (see
+ *   .logo-word in app/globals.css). Same mark in public/favicon.svg
+ *   (simplified: no check/cross).
  *
- * Same mark in public/favicon.svg (simplified: no check/cross).
+ * Verify by rendering + sampling pixels, never by eye alone (see
+ * hidden_files/section-34-part2.md §"Logo verification"): render at
+ * 16/30/44/54px and check the left-half pixel is emerald (G>R, G>150),
+ * the right-half pixel is rose (R>G, R>200), the seam midpoint is
+ * near-white, and at >=24px the check/cross pixels are white.
  */
 import { useId } from "react";
+
+/** The squircle tile path — shared by the fill, the clip and the rim. */
+export const LOGO_TILE_PATH =
+  "M17 4 H31 Q44 4 44 17 V31 Q44 44 31 44 H17 Q4 44 4 31 V17 Q4 4 17 4 Z";
+/** Diagonal seam: top (27,4) → bottom (21,44). */
+export const LOGO_SEAM = { x1: 27, y1: 4, x2: 21, y2: 44 } as const;
 
 export function LogoMark({ size = 32 }: { size?: number }) {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
   const yesId = `yes-${uid}`;
   const noId = `no-${uid}`;
-  const clipId = `coin-${uid}`;
+  const sheenId = `sheen-${uid}`;
+  const shadeId = `shade-${uid}`;
+  const clipId = `tile-${uid}`;
   const showGlyphs = size >= 24;
   return (
     <svg
@@ -40,60 +63,71 @@ export function LogoMark({ size = 32 }: { size?: number }) {
       style={{ flexShrink: 0, display: "block" }}
     >
       <defs>
-        {/* Soft emerald (YES) and soft rose (NO) — calm v2 palette, pastel
-            tints (§19): the saturated site tokens read too strong in a logo. */}
-        <linearGradient id={yesId} x1="0" y1="0" x2="0.6" y2="1">
+        {/* Soft tints (v2 palette, kept): the saturated site tokens read
+            too strong in a logo — the mark must stay pastel/calm. */}
+        <linearGradient id={yesId} x1="0" y1="0" x2="0.7" y2="1">
           <stop offset="0%" stopColor="#6ee7b7" />
           <stop offset="100%" stopColor="#34d399" />
         </linearGradient>
-        <linearGradient id={noId} x1="0.4" y1="0" x2="1" y2="1">
+        <linearGradient id={noId} x1="0.3" y1="0" x2="1" y2="1">
           <stop offset="0%" stopColor="#fda4af" />
           <stop offset="100%" stopColor="#fb7185" />
         </linearGradient>
+        {/* Flat top sheen + bottom shade: depth without a gloss blob. */}
+        <linearGradient id={sheenId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.22" />
+          <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+        </linearGradient>
+        <linearGradient id={shadeId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#0f172a" stopOpacity="0" />
+          <stop offset="100%" stopColor="#0f172a" stopOpacity="0.10" />
+        </linearGradient>
         <clipPath id={clipId}>
-          <circle cx="24" cy="24" r="20" />
+          <path d={LOGO_TILE_PATH} />
         </clipPath>
       </defs>
-      {/* Coin base + soft outer rim. */}
-      <circle cx="24" cy="24" r="20" fill="#0f172a" opacity="0.06" />
-      <circle cx="24" cy="24" r="19" fill={`url(#${yesId})`} />
-      {/* S-curve split: top of the coin to bottom, curving right then left —
-         the market rising and falling. The arc back up the RIGHT side closes
-         the shape, so the NO half is on the RIGHT of the curve and the YES
-         (emerald) half is on the LEFT. Sweep flag 0 matters: sweep 1 would
-         close the shape on the left and flip the halves (§19 bug). */}
-      <path
-        d="M24 5 C31 12 17 18 24 24 C31 30 17 36 24 43 A19 19 0 0 0 24 5 Z"
-        fill={`url(#${noId})`}
-      />
-      {/* Gloss: a white highlight sweeping the top of the coin (clipped). */}
+      {/* Tile base: full emerald, then the rose half clipped to the tile. */}
+      <path d={LOGO_TILE_PATH} fill={`url(#${yesId})`} />
       <g clipPath={`url(#${clipId})`}>
-        <ellipse
-          cx="24"
-          cy="11"
-          rx="15"
-          ry="6.5"
-          fill="#ffffff"
-          opacity="0.38"
-          transform="rotate(-16 24 11)"
+        <path
+          d="M27 4 L44 4 L44 44 L21 44 Z"
+          fill={`url(#${noId})`}
         />
-        {/* Bottom rim shadow for 3D depth. */}
-        <ellipse cx="24" cy="41" rx="15" ry="5" fill="#0f172a" opacity="0.14" />
+        {/* Crisp white seam on the diagonal split. */}
+        <line
+          x1={LOGO_SEAM.x1}
+          y1={LOGO_SEAM.y1}
+          x2={LOGO_SEAM.x2}
+          y2={LOGO_SEAM.y2}
+          stroke="#ffffff"
+          strokeWidth="2"
+          strokeOpacity="0.9"
+          strokeLinecap="round"
+        />
+        {/* Top sheen + bottom shade, both clipped to the tile. */}
+        <rect x="4" y="4" width="40" height="18" fill={`url(#${sheenId})`} />
+        <rect x="4" y="33" width="40" height="11" fill={`url(#${shadeId})`} />
       </g>
-      {/* Thin bright rim around the coin. */}
-      <circle cx="24" cy="24" r="19" fill="none" stroke="#ffffff" strokeOpacity="0.45" strokeWidth="1" />
+      {/* Thin bright rim around the tile. */}
+      <path
+        d={LOGO_TILE_PATH}
+        fill="none"
+        stroke="#ffffff"
+        strokeOpacity="0.5"
+        strokeWidth="1"
+      />
       {showGlyphs && (
         <>
-          {/* Check on the YES half. */}
+          {/* Check on the YES (emerald, left) half. */}
           <path
-            d="M9.5 24.5 L13.5 28.5 L19.5 20.5"
+            d="M11 24.5 L15.5 28.5 L21 20.5"
             fill="none"
             stroke="#fff"
             strokeWidth="3.2"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
-          {/* Cross on the NO half. */}
+          {/* Cross on the NO (rose, right) half. */}
           <path
             d="M30 19.5 L38 28.5 M38 19.5 L30 28.5"
             fill="none"

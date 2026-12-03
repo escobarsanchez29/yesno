@@ -4,7 +4,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { PublicKey } from "@solana/web3.js";
-import { useBurnerWallet } from "../lib/useBurnerWallet";
+import { useActiveWallet } from "../lib/useActiveWallet";
+import { useSettings } from "../lib/settings";
+import { useFavorites } from "../lib/favorites";
+import {
+  filterMarkets,
+  sortMarkets,
+  type MarketInfo,
+  type SortKey,
+} from "../lib/marketDiscovery";
 import { WalletBox } from "../lib/WalletBox";
 import { Logo } from "../lib/Logo";
 import { MarketImage } from "../lib/MarketImage";
@@ -70,10 +78,14 @@ function MarketCard({
   m,
   v,
   loading,
+  fav,
+  onToggleFav,
 }: {
   m: CuratedMarket;
   v: MarketView | null;
   loading: boolean;
+  fav: boolean;
+  onToggleFav: () => void;
 }) {
   const router = useRouter();
   const pct = v ? v.yesPct : m.seedPriceBps / 100;
@@ -125,6 +137,21 @@ function MarketCard({
           <span className={`tag ${catClass(m.category)}`}>{m.category}</span>
           <h3>{m.question}</h3>
         </div>
+        {/* §34 — favourite star: toggles without opening the market
+            (stopPropagation — the card itself is a link). */}
+        <button
+          type="button"
+          className="star-btn"
+          aria-pressed={fav}
+          aria-label={fav ? `Remove "${m.question}" from favorites` : `Save "${m.question}" to favorites`}
+          title={fav ? "Saved to favorites" : "Save to favorites"}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleFav();
+          }}
+        >
+          {fav ? "★" : "☆"}
+        </button>
       </div>
       {showSkeleton ? (
         <>
@@ -372,7 +399,13 @@ function MarketOfTheDay({
 }
 
 export default function Home() {
-  const wallet = useBurnerWallet();
+  const wallet = useActiveWallet();
+  const { settings } = useSettings();
+  const { favorites, isFavorite, toggle: toggleFavorite } = useFavorites();
+  // §34 — discovery state: live search text, sort order, favourites-only.
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState<SortKey>("ending");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
   const { refresh, publicKey } = wallet;
   const { round, history } = useBtcRound();
   const [views, setViews] = useState<Record<string, MarketView | null>>({});
@@ -551,25 +584,13 @@ export default function Home() {
   const liveCount =
     CURATED_MARKETS.filter((m) => m.pda).length + (round ? 1 : 0);
 
-  // The category filter (fixed 2 Dec 2026 — Nozi's bug report): the filter
-  // used to change only the list far below the strips, so tapping a chip
-  // looked like nothing happened. The filtered list is defined FIRST and
-  // drives the pool total, the strips AND the list, so a tap changes
-  // everything on screen at once. The BTC round never appears in the
-  // list — it lives in the Live strip only.
-  const filtered =
-    cat === "All"
-      ? CURATED_MARKETS.filter((m) => m.id !== ROUND_ID)
-      : CURATED_MARKETS.filter((m) => m.category === cat && m.id !== ROUND_ID);
-
-  const viewOf = (m: CuratedMarket) => views[m.id] ?? null;
   /**
    * Live state with a seed-data fallback: before the first RPC poll returns
    * (or when the public RPC rate-limits), strips still render from the
    * curated endsAt / seed pool instead of staying blank. Live data refines
    * them as soon as it arrives.
-   * Declared BEFORE poolTotal: poolTotal's useMemo calls stateOf during
-   * the render, and a const declared after it would be a TDZ error.
+   * Declared BEFORE filtered/poolTotal: both call stateOf during the
+   * render, and a const declared after them would be a TDZ error.
    */
   const stateOf = (m: CuratedMarket) => {
     const v = views[m.id];
@@ -587,6 +608,49 @@ export default function Home() {
     };
   };
 
+  // §34 — the numbers the discovery sort/filter need, per market.
+  const info = useMemo(() => {
+    const out: Record<string, MarketInfo> = {};
+    for (const m of CURATED_MARKETS) {
+      const s = stateOf(m);
+      out[m.id] = { pool: s.pool, secondsLeft: s.secondsLeft, resolved: s.resolved };
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [views]);
+
+  // The category filter (fixed 2 Dec 2026 — Nozi's bug report): the filter
+  // used to change only the list far below the strips, so tapping a chip
+  // looked like nothing happened. The filtered list is defined FIRST and
+  // drives the pool total, the strips AND the list, so a tap changes
+  // everything on screen at once. The BTC round never appears in the
+  // list — it lives in the Live strip only.
+  // §34 — category + favourites + hide-resolved + search compose into
+  // this ONE list (lib/marketDiscovery.ts); the sort below orders the
+  // list itself, while the strips keep their own orderings.
+  const filtered = useMemo(
+    () =>
+      filterMarkets(CURATED_MARKETS.filter((m) => m.id !== ROUND_ID), {
+        category: cat,
+        favoritesOnly,
+        favorites,
+        hideResolved: settings.hideResolved,
+        query,
+        info,
+      }),
+    [cat, favoritesOnly, favorites, settings.hideResolved, query, info],
+  );
+
+  // §34 — the list order: Ending soon (least time left), Most active
+  // (biggest pool — the on-chain proxy for attention), Newest
+  // (creation order, reversed). Ties keep the curated order.
+  const sortedList = useMemo(
+    () => sortMarkets(filtered, sort, info),
+    [filtered, sort, info],
+  );
+
+  const viewOf = (m: CuratedMarket) => views[m.id] ?? null;
+
   const poolTotal = useMemo(() => {
     // §20 finding #9e: the old sum only counted markets whose live view
     // had arrived, so during the ~15s refresh the total flashed "0 play
@@ -596,7 +660,7 @@ export default function Home() {
     for (const m of filtered) sum += stateOf(m).pool / 1_000_000;
     return sum;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [views, cat]);
+  }, [filtered, views]);
   const isLive = (m: CuratedMarket) => !!m.pda && !stateOf(m).resolved;
 
   // F5 — discovery strips, always inside the active filter (see above):
@@ -613,7 +677,7 @@ export default function Home() {
         .sort((a, b) => stateOf(a).secondsLeft - stateOf(b).secondsLeft)
         .slice(0, 3),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [views, cat],
+    [filtered, views],
   );
   const mostActive = useMemo(
     () =>
@@ -622,12 +686,12 @@ export default function Home() {
         .sort((a, b) => stateOf(b).pool - stateOf(a).pool)
         .slice(0, 3),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [views, cat],
+    [filtered, views],
   );
   const newest = useMemo(
     () => [...filtered].reverse().filter((m) => isLive(m)).slice(0, 3),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [views, cat],
+    [filtered, views],
   );
 
   // §21 item 4 — Live strip: what is live RIGHT NOW, ending soonest
@@ -650,7 +714,7 @@ export default function Home() {
     }
     return items.slice(0, 6);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [views, cat, roundLive]);
+  }, [filtered, views, roundLive]);
 
   // §22 finding #4: when the round card is prepended to the strip (the
   // Worker answer arrives after first paint), the browser keeps the
@@ -976,14 +1040,25 @@ export default function Home() {
             A whole market in 10 minutes: trade, finish, claim. This one has
             ended — YES won — and winners can still claim.
           </p>
-          <MarketCard m={lightning} v={viewOf(lightning)} loading={loading && !everLoaded} />
+          <MarketCard
+            m={lightning}
+            v={viewOf(lightning)}
+            loading={loading && !everLoaded}
+            fav={isFavorite(lightning.id)}
+            onToggleFav={() => toggleFavorite(lightning.id)}
+          />
         </section>
       )}
 
       <section id="markets">
         <h2 style={{ margin: "24px 0 4px" }}>Markets</h2>
         <p className="small" style={{ marginTop: 0 }}>
-          {cat === "All" ? (
+          {query.trim() !== "" || favoritesOnly ? (
+            <>
+              {filtered.length} matching market{filtered.length === 1 ? "" : "s"} ·{" "}
+              {poolTotal.toFixed(0)} play coins in pools
+            </>
+          ) : cat === "All" ? (
             <>
               {liveCount} live · {poolTotal.toFixed(0)} play coins in pools ·
               prices update every 15 seconds
@@ -1002,6 +1077,39 @@ export default function Home() {
           onRetry={() => void pollRefresh()}
         />
 
+        {/* §34 — discovery: live search + sort + favourites. All four
+            (search, sort, favourites, category) filter the same list,
+            so they compose: search within favourites, sorted by pool,
+            in one category — all at once. */}
+        <div className="discovery-row">
+          <input
+            type="search"
+            className="text-input discovery-search"
+            placeholder="Search markets…"
+            aria-label="Search markets"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {query !== "" && (
+            <button type="button" className="chip" onClick={() => setQuery("")}>
+              Clear
+            </button>
+          )}
+          <label className="small sort-label">
+            Sort by{" "}
+            <select
+              className="sort-select"
+              value={sort}
+              onChange={(e) => setSort(e.target.value as SortKey)}
+              aria-label="Sort markets"
+            >
+              <option value="ending">Ending soon</option>
+              <option value="active">Most active</option>
+              <option value="newest">Newest</option>
+            </select>
+          </label>
+        </div>
+
         {/* ADAPT #13: all six categories stay, but the row scrolls
             horizontally on a phone instead of wrapping into two rows. */}
         <div className="chips-scroll" role="group" aria-label="Filter by category">
@@ -1014,6 +1122,15 @@ export default function Home() {
               {c}
             </button>
           ))}
+          <button
+            type="button"
+            className={`chip${favoritesOnly ? " on" : ""}`}
+            aria-pressed={favoritesOnly}
+            onClick={() => setFavoritesOnly((f) => !f)}
+            title="Show only markets you starred"
+          >
+            ★ Favorites{favorites.length > 0 ? ` (${favorites.length})` : ""}
+          </button>
         </div>
 
         {endingSoon.length > 0 && (
@@ -1053,20 +1170,57 @@ export default function Home() {
         {loading && !everLoaded && liveCount > 0 && <p>Loading live prices…</p>}
         {!loading && filtered.length === 0 && (
           <section className="card">
-            <h2>No markets in {cat} yet</h2>
-            <p>
-              Nothing in this category right now — new markets are added
-              regularly. Try another category, or browse everything.
-            </p>
-            <p>
-              <button className="chip on" onClick={() => setCat("All")}>
-                Show all markets
-              </button>
-            </p>
+            {query.trim() !== "" ? (
+              <>
+                <h2>No markets match “{query.trim()}”</h2>
+                <p>
+                  Try a different word, or clear the search to browse
+                  everything.
+                </p>
+                <p>
+                  <button className="chip on" onClick={() => setQuery("")}>
+                    Clear search
+                  </button>
+                </p>
+              </>
+            ) : favoritesOnly ? (
+              <>
+                <h2>No favorites yet</h2>
+                <p>
+                  Tap the star on any market card to save it here — your
+                  favorites stay on this device.
+                </p>
+                <p>
+                  <button className="chip on" onClick={() => setFavoritesOnly(false)}>
+                    Show all markets
+                  </button>
+                </p>
+              </>
+            ) : (
+              <>
+                <h2>No markets in {cat} yet</h2>
+                <p>
+                  Nothing in this category right now — new markets are added
+                  regularly. Try another category, or browse everything.
+                </p>
+                <p>
+                  <button className="chip on" onClick={() => setCat("All")}>
+                    Show all markets
+                  </button>
+                </p>
+              </>
+            )}
           </section>
         )}
-        {filtered.map((m) => (
-          <MarketCard key={m.id} m={m} v={viewOf(m)} loading={loading && !everLoaded} />
+        {sortedList.map((m) => (
+          <MarketCard
+            key={m.id}
+            m={m}
+            v={viewOf(m)}
+            loading={loading && !everLoaded}
+            fav={isFavorite(m.id)}
+            onToggleFav={() => toggleFavorite(m.id)}
+          />
         ))}
       </section>
 

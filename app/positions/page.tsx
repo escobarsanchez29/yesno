@@ -4,7 +4,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { PublicKey } from "@solana/web3.js";
 import type { SwapDirection } from "@pm-amm/sdk";
-import { useBurnerWallet } from "../../lib/useBurnerWallet";
+import { useActiveWallet } from "../../lib/useActiveWallet";
+import { useSettings } from "../../lib/settings";
+import {
+  loadTradeLog,
+  mergeActivity,
+  recordTrade,
+  type ActivityEntry,
+  type OnChainSig,
+} from "../../lib/tradeLog";
+import { formatLocalDateTime } from "../../lib/formatLocal";
 import { getBalances } from "../../lib/burner";
 import { WalletBox } from "../../lib/WalletBox";
 import { catClass } from "../../lib/categoryStyle";
@@ -16,6 +25,7 @@ import {
   fetchAllPositions,
   fetchMarketViews,
   fmtPct,
+  getConnection,
   type MarketView,
 } from "../../lib/solana";
 import { useBtcRound } from "../../lib/useBtcRound";
@@ -104,7 +114,9 @@ interface Row {
 type PosState = "pending" | "loaded" | "error";
 
 export default function PositionsPage() {
-  const wallet = useBurnerWallet();
+  const wallet = useActiveWallet();
+  // §34 — settings: the slippage guard applies to Sell here too.
+  const { settings } = useSettings();
   const { client, publicKey, balances, refreshExpecting, connection } = wallet;
   const [views, setViews] = useState<Record<string, MarketView | null>>({});
   // §28 — WHEN the views in state were last read successfully (ms).
@@ -457,6 +469,77 @@ export default function PositionsPage() {
   // view lands (§25) — never a fabricated seed number.
   const totalValue = rows.reduce((s, r) => s + (r.valueNow ?? 0), 0);
 
+  // §34 — Activity: the local trade log merged with the wallet's
+  // on-chain signatures. The log shows immediately (it is already on
+  // this device); the on-chain fetch only adds trades the log does
+  // not know about. Faucet/drip transactions are not trades and are
+  // filtered out (they touch no market PDA and are not in the log).
+  const [activity, setActivity] = useState<ActivityEntry[]>([]);
+  const [activityLoading, setActivityLoading] = useState(false);
+  const [activityOnchainOk, setActivityOnchainOk] = useState<boolean | null>(null);
+  const [activityError, setActivityError] = useState<string | null>(null);
+  const loadActivity = useCallback(async () => {
+    if (!publicKey) return;
+    const walletAddr = publicKey.toBase58();
+    const local = loadTradeLog();
+    // Local entries first — the on-chain fetch only adds to them.
+    setActivity(mergeActivity(local, [], walletAddr, {}));
+    setActivityLoading(true);
+    try {
+      const conn = getConnection();
+      const sigs = await conn.getSignaturesForAddress(publicKey, { limit: 25 });
+      const pdaToId: Record<string, string> = {};
+      for (const m of liveMarkets) pdaToId[m.pda.toBase58()] = m.id;
+      const onchain: OnChainSig[] = [];
+      for (let i = 0; i < sigs.length; i += 5) {
+        const chunk = sigs.slice(i, i + 5);
+        const txs = await Promise.all(
+          chunk.map((s) =>
+            conn
+              .getTransaction(s.signature, { maxSupportedTransactionVersion: 0 })
+              .catch(() => null),
+          ),
+        );
+        chunk.forEach((s, j) => {
+          const tx = txs[j];
+          let marketPda: string | null = null;
+          // getAccountKeys() covers both legacy and v0 messages: the
+          // static keys are the program + market + wallet accounts.
+          const keys = tx?.transaction.message.getAccountKeys().staticAccountKeys;
+          if (keys) {
+            for (const k of keys) {
+              const addr = k.toBase58();
+              if (pdaToId[addr]) {
+                marketPda = addr;
+                break;
+              }
+            }
+          }
+          const inLog = local.some((e) => e.sig === s.signature);
+          if (marketPda || inLog) {
+            onchain.push({ sig: s.signature, blockTime: s.blockTime ?? null, marketPda });
+          }
+        });
+      }
+      setActivity(mergeActivity(local, onchain, walletAddr, pdaToId));
+      setActivityOnchainOk(true);
+      setActivityError(null);
+    } catch (e) {
+      // On-chain history unreadable — the local log above still stands,
+      // and the section says so honestly instead of showing empty.
+      setActivityOnchainOk(false);
+      setActivityError(e instanceof Error ? e.message : "Could not read on-chain history.");
+    } finally {
+      setActivityLoading(false);
+    }
+  }, [publicKey, liveMarkets]);
+
+  // Load activity when the wallet is known (and again if the wallet
+  // changes — a connected wallet has its own history).
+  useEffect(() => {
+    if (publicKey) void loadActivity();
+  }, [publicKey, loadActivity]);
+
   /**
    * Live sell quote for one side of a row (§17.2 — sell from here, no need
    * to open the market page). Same quoteSwap the detail page uses.
@@ -508,7 +591,8 @@ export default function PositionsPage() {
         row.pda,
         dir,
         Math.floor(sq.held * 1_000_000),
-        minOutput(sq.q),
+        // §34 — the slippage guard comes from settings.
+        minOutput(sq.q, settings.slippageBps),
       );
       // §26 — refresh the balance FIRST, and verify the read shows the
       // sale (a racing read can return the pre-trade balance and cache
@@ -535,6 +619,19 @@ export default function PositionsPage() {
             : `Sold all your ${s.toUpperCase()} on this market for about ${(sq.q.out / 1_000_000).toFixed(2)} coins.`,
         sigs: [sig],
       });
+      // §34 — record the trade for the Activity log below.
+      recordTrade({
+        sig,
+        wallet: publicKey.toBase58(),
+        marketId: row.id,
+        pda: row.pda.toBase58(),
+        kind: "sell",
+        side: s,
+        amountIn: gained ?? sq.q.out / 1_000_000,
+        amountOut: sq.held,
+        at: Date.now(),
+      });
+      void loadActivity();
     } catch (e) {
       setNotice({
         kind: "err",
@@ -546,7 +643,7 @@ export default function PositionsPage() {
   };
 
   const claimOne = async (row: Row) => {
-    if (!client) return;
+    if (!client || !publicKey) return;
     setBusy(true);
     setNotice({ kind: "busy", text: "Claiming your winnings…" });
     try {
@@ -557,10 +654,23 @@ export default function PositionsPage() {
         text: `Claimed ${row.winningBalance.toFixed(1)} coins — you won!`,
         sigs: [sig],
       });
+      // §34 — record the claim for the Activity log below.
+      recordTrade({
+        sig,
+        wallet: publicKey.toBase58(),
+        marketId: row.id,
+        pda: row.pda.toBase58(),
+        kind: "claim",
+        side: row.winner,
+        amountIn: row.winningBalance,
+        amountOut: row.winningBalance,
+        at: Date.now(),
+      });
       // §26 — balance refresh FIRST and verified (see doSell): a racing
       // read caches the pre-claim balance and the header stays stale.
       await refreshExpecting(usdcBefore + row.winningBalance);
       await pollRefresh();
+      void loadActivity();
     } catch (e) {
       setNotice({
         kind: "err",
@@ -572,7 +682,7 @@ export default function PositionsPage() {
   };
 
   const claimAll = async () => {
-    if (!client || claimable.length === 0) return;
+    if (!client || !publicKey || claimable.length === 0) return;
     setBusy(true);
     setNotice({ kind: "busy", text: `Claiming ${claimable.length} winning markets…` });
     const sigs: string[] = [];
@@ -585,6 +695,18 @@ export default function PositionsPage() {
         sigs.push(sig);
         gained += row.winningBalance;
         done += 1;
+        // §34 — record each claim for the Activity log below.
+        recordTrade({
+          sig,
+          wallet: publicKey.toBase58(),
+          marketId: row.id,
+          pda: row.pda.toBase58(),
+          kind: "claim",
+          side: row.winner,
+          amountIn: row.winningBalance,
+          amountOut: row.winningBalance,
+          at: Date.now(),
+        });
       } catch {
         // Keep going with the rest; the failed one stays claimable.
       }
@@ -598,6 +720,7 @@ export default function PositionsPage() {
       // §26 — verified balance refresh first (see claimOne).
       await refreshExpecting(usdcBefore + gained);
       await pollRefresh();
+      void loadActivity();
     } else {
       setNotice({ kind: "err", text: "Nothing claimed — try again in a moment." });
     }
@@ -827,6 +950,79 @@ export default function PositionsPage() {
           })}
         </>
       )}
+
+      {/* §34 — Activity: the local trade log merged with the wallet's
+          on-chain signatures (see loadActivity above). A trade shows
+          here right after it is made — the list is real entries, never
+          a placeholder. */}
+      <section className="card">
+        <h2>Activity</h2>
+        <p className="small" style={{ marginTop: 0 }}>
+          Every trade this wallet made, newest first. Trades made in
+          this app show the side and the amounts; older on-chain trades
+          show what the chain recorded.
+        </p>
+        {activityOnchainOk === false && (
+          <p className="small">
+            Could not read on-chain history just now — showing the trades
+            recorded in this browser.
+            {activityError ? ` (${activityError})` : ""}
+          </p>
+        )}
+        {activityLoading && activity.length === 0 ? (
+          <p>Loading activity…</p>
+        ) : activity.length === 0 ? (
+          <p className="small">
+            No trades yet — buy YES or NO on a market and it will show up
+            here.
+          </p>
+        ) : (
+          <>
+            {activity.map((a) => {
+              const m = a.marketId ? getMarket(a.marketId.split("#")[0]) : null;
+              const roundSuffix =
+                a.marketId?.includes("#") ? ` · round #${a.marketId.split("#")[1]}` : "";
+              const what =
+                a.kind === "buy" && a.side
+                  ? `Bought ${a.side.toUpperCase()} — ${(a.amountIn ?? 0).toFixed(1)} coins → about ${(a.amountOut ?? 0).toFixed(1)} ${a.side.toUpperCase()} shares`
+                  : a.kind === "sell" && a.side
+                    ? `Sold ${a.side.toUpperCase()} — ${(a.amountOut ?? 0).toFixed(1)} shares → ${(a.amountIn ?? 0).toFixed(2)} coins`
+                    : a.kind === "claim"
+                      ? `Claimed ${(a.amountOut ?? 0).toFixed(1)} coins — you won`
+                      : a.kind === "redeem"
+                        ? `Redeemed ${(a.amountOut ?? 0).toFixed(1)} YES+NO pairs → ${(a.amountIn ?? 0).toFixed(1)} coins`
+                        : "On-chain trade";
+              return (
+                <div key={a.sig} className="activity-row">
+                  <div>
+                    <strong>
+                      {m ? m.question : "On-chain transaction"}
+                      {roundSuffix}
+                    </strong>
+                    <span className="small"> · {what}</span>
+                  </div>
+                  <span className="small">
+                    {a.at > 0 ? formatLocalDateTime(Math.floor(a.at / 1000)) : "Time unknown"} ·{" "}
+                    <a href={EXPLORER_TX(a.sig)} target="_blank" rel="noreferrer" className="mono">
+                      {a.sig.slice(0, 8)}…
+                    </a>
+                  </span>
+                </div>
+              );
+            })}
+            <p>
+              <button
+                type="button"
+                className="chip"
+                onClick={() => void loadActivity()}
+                disabled={activityLoading}
+              >
+                {activityLoading ? "Refreshing…" : "Refresh activity"}
+              </button>
+            </p>
+          </>
+        )}
+      </section>
 
       <p className="small">
         The sell value is what you would actually get for selling everything
