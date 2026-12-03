@@ -7,7 +7,7 @@ import { PublicKey } from "@solana/web3.js";
 import type { SwapDirection } from "@pm-amm/sdk";
 import { useActiveWallet } from "../../../lib/useActiveWallet";
 import { useSettings } from "../../../lib/settings";
-import { checkAmount, toRawCoins } from "../../../lib/tradeAmount";
+import { checkAmount, defaultAmountText, toRawCoins } from "../../../lib/tradeAmount";
 import { recordTrade } from "../../../lib/tradeLog";
 import { FundingNote } from "../../../lib/WalletBox";
 import { getMarket } from "../../../lib/markets";
@@ -34,7 +34,12 @@ import {
 } from "../../../lib/priceHistory";
 import { cachedState, loadView, saveView } from "../../../lib/marketViewCache";
 import { useBtcRound, selectLastRound, type BtcRound } from "../../../lib/useBtcRound";
-import { deriveRoundExpiry, type RoundExpiryStatus } from "../../../lib/roundExpired";
+import {
+  deriveRoundExpiry,
+  resolveRoundPageState,
+  type RoundExpiryStatus,
+  type RoundPageState,
+} from "../../../lib/roundExpired";
 import { tradeLanded } from "../../../lib/tradeOutcome";
 import {
   effectiveOutcome,
@@ -190,7 +195,14 @@ export default function MarketClient({ id }: { id: string }) {
   // The BTC round market (§21 item 5): the current round comes from the
   // Worker — pda, marketId and end time change every ~15 minutes.
   const isRound = id === ROUND_ID;
-  const { round, history, stale: roundStale, refresh: refreshRound } = useBtcRound();
+  const {
+    round,
+    history,
+    loading: roundLoading,
+    lastUpdated: roundLastUpdated,
+    stale: roundStale,
+    refresh: refreshRound,
+  } = useBtcRound();
 
   const [view, setView] = useState<MarketView | null>(null);
   // §29 — the previous round's on-chain view (same batched read as the
@@ -211,6 +223,25 @@ export default function MarketClient({ id }: { id: string }) {
   // all read the parsed number, so they follow the typed value live.
   // The initial value is the default-trade-amount setting.
   const [amountText, setAmountText] = useState(() => String(settings.defaultAmount));
+  // §37 — whether the user has edited the amount (chip tap or typing).
+  // The initializer above runs on the FIRST render, which during
+  // hydration still sees the server settings snapshot (defaultAmount
+  // 10); the stored setting (e.g. 25) arrives only after hydration.
+  // Until the user touches the amount, follow the setting — so a fresh
+  // load and a client-side navigation start at the same amount, and
+  // changing the setting updates a fresh ticket. Never overwrites a
+  // user-typed amount.
+  const amountTouchedRef = useRef(false);
+  useEffect(() => {
+    if (
+      !amountTouchedRef.current &&
+      amountText !== String(settings.defaultAmount)
+    ) {
+      setAmountText(
+        defaultAmountText(amountText, settings.defaultAmount, amountTouchedRef.current),
+      );
+    }
+  }, [settings.defaultAmount, amountText]);
   // Confirm toggle (§34b): the Buy button arms on the first tap and
   // sends on the second. Disarmed whenever the trade changes.
   const [confirmArmed, setConfirmArmed] = useState(false);
@@ -615,6 +646,32 @@ export default function MarketClient({ id }: { id: string }) {
   // state (below), never the trade ticket on a possibly-ended round
   // and never "Trading closed".
   const roundStaleNoView = isRound && roundExpiry === "loading";
+  // §37 — what the round page may honestly show before any round
+  // record exists (see lib/roundExpired.resolveRoundPageState): the
+  // "being created" gap state only when the Worker answered (freshly)
+  // that there is no current round — never on the first paint, while
+  // the first fetch is still in flight, or after a failed first
+  // fetch. Those states render a neutral "Checking…" instead (the
+  // early return below). A live round is "live" here regardless of
+  // the fetch state, so a late Worker answer can never hide its ticket.
+  const roundPageState: RoundPageState = isRound
+    ? resolveRoundPageState({
+        hasRound: round !== null,
+        loading: roundLoading,
+        lastUpdatedMs: roundLastUpdated,
+        nowMs: now,
+      })
+    : "live";
+  // §37 — the genuine between-rounds gap, now reachable: the Worker
+  // keeps serving the ENDED round as `current` until the cron
+  // publishes the replacement, so `round` is non-null through the
+  // whole gap and the old `isRound && !round` early return never
+  // fired — the page showed a dead "Trading is closed" instead of the
+  // designed gap state. An ended, not-yet-resolved round IS the gap:
+  // last-round card + "next round is being created", with the
+  // position/claim UI kept below. (A resolved round keeps the ended
+  // UI with its claim path instead.)
+  const roundGap = isRound && round !== null && expired && !resolved;
   // §27 — keep the "awaiting resolution" predicate current (see the ref
   // declared above `load`): while this market has ended but the chain
   // has not confirmed the outcome, failed polls retry in 3s.
@@ -630,7 +687,33 @@ export default function MarketClient({ id }: { id: string }) {
   // current round itself once it has ended) stays visible above the
   // "next round is being created" state, so a just-ended round's
   // result and claim path stay on screen.
-  if (isRound && !round) {
+  // §37 — the "being created" state is gated on roundPageState: it
+  // renders ONLY when the Worker answered (freshly) that there is no
+  // current round. Before the first answer — first paint, first fetch
+  // in flight, or a failed first fetch — the page renders a neutral
+  // "Checking the latest round…" instead: the old bare `!round` check
+  // showed "being created" for a LIVE round for ~20s on first load.
+  // The ended-round gap (Worker still serving the ended round) does
+  // NOT come through here — see roundGap in the main render below.
+  if (isRound && roundPageState === "checking") {
+    return (
+      <main>
+        <p>
+          <Link href="/">← All markets</Link>
+        </p>
+        <h1>{curated.question}</h1>
+        <LastRoundCard lastRound={lastRound} lastWinner={lastWinner} />
+        <h2>Checking the latest round…</h2>
+        <p>
+          The latest round is being read right now — the trade ticket
+          appears as soon as it arrives. If this takes a while, the
+          round may be changing over; the Live strip on the{" "}
+          <Link href="/">home page</Link> shows the same round.
+        </p>
+      </main>
+    );
+  }
+  if (isRound && roundPageState === "gap") {
     return (
       <main>
         <p>
@@ -1240,7 +1323,10 @@ export default function MarketClient({ id }: { id: string }) {
                 key={a}
                 type="button"
                 className={`chip${amountValue === a ? " on" : ""}`}
-                onClick={() => setAmountText(String(a))}
+                onClick={() => {
+                  amountTouchedRef.current = true;
+                  setAmountText(String(a));
+                }}
               >
                 {a}
               </button>
@@ -1258,7 +1344,10 @@ export default function MarketClient({ id }: { id: string }) {
               autoComplete="off"
               placeholder={String(settings.defaultAmount)}
               value={amountText}
-              onChange={(e) => setAmountText(e.target.value)}
+              onChange={(e) => {
+                amountTouchedRef.current = true;
+                setAmountText(e.target.value);
+              }}
               aria-label="Amount in play coins"
               aria-invalid={amountCheck.error !== null}
               aria-describedby={amountCheck.error ? "amount-error" : undefined}
@@ -1399,8 +1488,28 @@ export default function MarketClient({ id }: { id: string }) {
 
       {(expired || resolved) && !resolved && (
         <section className="card">
-          <h2>This market has ended</h2>
-          <p>Trading is closed. The YesNo team resolves it using the source below, then winners can claim.</p>
+          {roundGap ? (
+            // §37 — the genuine between-rounds gap: the round has
+            // ended and the next one is not published yet. Show the
+            // designed gap state (the last-round card above already
+            // shows the ended round's result) — never a dead "Trading
+            // is closed" page while the next round is on its way.
+            // The round hook re-fetches every 3s in this state, so
+            // the page flips to the new round within seconds of the
+            // publish, with no manual reload.
+            <>
+              <h2>The next round is being created</h2>
+              <p>
+                Round #{round?.round} has ended. The next round starts in a
+                moment — this page will switch to it automatically.
+              </p>
+            </>
+          ) : (
+            <>
+              <h2>This market has ended</h2>
+              <p>Trading is closed. The YesNo team resolves it using the source below, then winners can claim.</p>
+            </>
+          )}
         </section>
       )}
 
@@ -1590,17 +1699,28 @@ export default function MarketClient({ id }: { id: string }) {
           href="#" — it now really retries, and reports the result. */}
       {(expired || resolved) ? (
         <p className="small">
-          This market has ended — trading is closed.{" "}
-          {position && (position.yes > 0 || position.no > 0) ? (
+          {roundGap ? (
             <>
-              {resolved && winner && winningBalance > 0
-                ? "You won — claim your coins from Your position above."
-                : "If you won, claim your coins from Your position above or on My positions."}
+              Round #{round?.round} has ended — the next round is being
+              created.{" "}
+              Winners claim from their position — see{" "}
+              <Link href="/positions">My positions</Link>.
             </>
           ) : (
             <>
-              Winners claim from their position — see{" "}
-              <Link href="/positions">My positions</Link>.
+              This market has ended — trading is closed.{" "}
+              {position && (position.yes > 0 || position.no > 0) ? (
+                <>
+                  {resolved && winner && winningBalance > 0
+                    ? "You won — claim your coins from Your position above."
+                    : "If you won, claim your coins from Your position above or on My positions."}
+                </>
+              ) : (
+                <>
+                  Winners claim from their position — see{" "}
+                  <Link href="/positions">My positions</Link>.
+                </>
+              )}
             </>
           )}
         </p>

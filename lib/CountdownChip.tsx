@@ -14,8 +14,18 @@
 // never recreated, and only this text node updates — once a second,
 // at a fixed width (tabular-nums + min-width in globals.css), so the
 // card does not move under a tap.
+//
+// §37 — hydration fix (React error #418): the chip used to compute
+// timeLeft(endsAt - Date.now()) on the very first render. The static
+// export bakes the build-time text into the HTML, but the client
+// renders with the visitor's clock, so the text never matches and
+// React discards the whole SSR tree on every visit. The chip now
+// renders a neutral fallback until it has mounted on the client, and
+// only then starts the live countdown — the server HTML and the first
+// client render agree, so there is no mismatch.
 "use client";
 
+import { useEffect, useState } from "react";
 import { useNow } from "./useNow";
 import { timeLeft } from "./solana";
 
@@ -28,8 +38,13 @@ export function CountdownChip({
   /** Shown while the end time is unknown. */
   fallback?: string;
 }) {
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    setMounted(true);
+  }, []);
   const now = useNow();
-  if (endsAt <= 0) return <span className="count-chip">{fallback}</span>;
+  if (!mounted || endsAt <= 0)
+    return <span className="count-chip">{fallback}</span>;
   return (
     <span className="count-chip">
       {timeLeft(Math.max(endsAt - now / 1000, 0))}

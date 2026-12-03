@@ -47,10 +47,17 @@ export function HeaderWallet() {
   const wrapRef = useRef<HTMLDivElement>(null);
 
   // Close on outside click / Escape.
+  // §37 — the wallet-adapter modal is a portal OUTSIDE this wrapper:
+  // a mousedown on it used to count as "outside" and close the popover
+  // the instant the user picked a wallet in the modal — so even a
+  // recorded connect failure was hidden behind a closed popover. Clicks
+  // inside the modal never close the popover now.
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+      const t = e.target as Node;
+      if (t instanceof Element && t.closest(".wallet-adapter-modal")) return;
+      if (wrapRef.current && !wrapRef.current.contains(t)) {
         setOpen(false);
       }
     };
@@ -143,12 +150,21 @@ export function HeaderWallet() {
               ? "Ready to trade. Play money only — no real value."
               : "Setting up your free play wallet…";
 
+  // §37 — a recorded connect failure forces the popover visible: the
+  // adapter modal closes the moment a wallet is picked, and the failure
+  // is only known AFTER that close — so gating the popover on `open`
+  // alone hid the message until the user manually reopened it (and the
+  // §36 click-test reopened it to nothing). While a failure is recorded
+  // the popover stays up; Dismiss (or a fresh attempt / success) clears
+  // it and the popover follows `open` again.
+  const popoverOpen = open || connectError !== null;
+
   return (
     <div className="wallet-wrap" ref={wrapRef}>
       <button
         type="button"
         className="wallet-pill"
-        aria-expanded={open}
+        aria-expanded={popoverOpen}
         aria-haspopup="dialog"
         onClick={() => setOpen((o) => !o)}
         title={source === "external" ? `Connected with ${walletName ?? "your wallet"}` : "Your play wallet"}
@@ -159,7 +175,7 @@ export function HeaderWallet() {
         </span>
         <strong>{balances?.usdc?.toFixed(1) ?? "…"} coins</strong>
       </button>
-      {open && (
+      {popoverOpen && (
         <div className="wallet-pop" role="dialog" aria-label="Your wallet">
           <p className="small" style={{ marginTop: 0 }}>
             {source === "external"
@@ -221,7 +237,16 @@ export function HeaderWallet() {
               the error only reached onError). Say what happened and how
               to fix it, right here in the popover — with the install
               link for the wallet that was picked. Matches the install
-              interstitial Solflare already shows when it is missing. */}
+              interstitial Solflare already shows when it is missing.
+              §37 — why the §36 message never surfaced in the cloud
+              browser: (1) a not-installed wallet never reaches onError
+              at all (the provider never attempts the connect — the
+              bridge now records it from the wallet's readyState), and
+              (2) the popover used to close on the modal's own mousedown
+              (portal outside this wrapper) and only rendered while
+              `open` — so the message had nowhere to appear. Both are
+              fixed: the popover ignores modal clicks and stays up while
+              a failure is recorded. */}
           {connectError && (
             <p className="error" role="alert">
               {connectError.notInstalled ? (

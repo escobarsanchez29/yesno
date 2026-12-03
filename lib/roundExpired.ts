@@ -35,6 +35,18 @@ export const ROUND_FETCH_TIMEOUT_MS = 10_000;
 /** Round data older than this (no successful Worker fetch) is stale. */
 export const ROUND_DATA_STALE_MS = 30_000;
 
+/** §37 — fast round re-fetch while there is no live round to show.
+ * The normal 15s heartbeat is fine while a round is live, but it is
+ * far too slow in the three states where the page is WAITING for a
+ * round: the first load (a hung first fetch + a 15s wait put the wrong
+ * "being created" placeholder on screen for ~20s in the §36
+ * click-test), the genuine between-rounds gap, and the rollover watch
+ * (the known round has ended and the Worker still serves it until the
+ * cron publishes the replacement). A Worker KV read is cheap; polling
+ * it every 3s in those states makes the new round appear within
+ * seconds of being published. */
+export const ROUND_FAST_POLL_MS = 3_000;
+
 /**
  * True when no Worker fetch has succeeded within ROUND_DATA_STALE_MS.
  * `null` (never fetched successfully — the first load is still in
@@ -110,4 +122,57 @@ export function deriveRoundExpiry(input: RoundExpiryInput): RoundExpiryStatus {
   }
   if (input.roundFresh && input.endsAtSec > 0) return "tradable";
   return "loading";
+}
+
+/**
+ * §37 — what the round page may honestly show BEFORE any round
+ * record exists (the `isRound && !round` early return in
+ * MarketClient). This is only about PRESENCE — whether the Worker has
+ * told us there is a round — never about tradability, which is
+ * deriveRoundExpiry's job above.
+ *
+ * The §36 bug this replaces: the early return fired whenever `round`
+ * was null, including on the FIRST PAINT, before the Worker's first
+ * fetch had answered — so a live round's page showed "the next one is
+ * being created" for ~20s (a hung first fetch + a 15s re-poll). The
+ * "being created" state may only render when we KNOW there is no live
+ * round: the Worker answered, said null, and that answer is still
+ * fresh. Until then the page says it is checking — never a gap claim
+ * about a round it has not heard about yet.
+ */
+export type RoundPageState =
+  /** A current round record exists — render the normal page (its
+   * tradability is deriveRoundExpiry's job, including the ended-round
+   * gap state in MarketClient). */
+  | "live"
+  /** No round record yet and no fresh Worker answer saying there is
+   * none: the first fetch is still in flight, it failed, or the last
+   * answer is too old to trust. Render a neutral "Checking the latest
+   * round…" state, never "being created". */
+  | "checking"
+  /** The Worker answered (recently) and serves no current round: the
+   * genuine between-rounds gap. Render the designed gap state
+   * (last-round card + "next round is being created"). */
+  | "gap";
+
+export interface RoundPageStateInput {
+  /** A current round record is in state. */
+  hasRound: boolean;
+  /** The first Worker fetch is still running (useBtcRound `loading`). */
+  loading: boolean;
+  /** Wall-clock ms of the last SUCCESSFUL Worker fetch (null before
+   * the first success). */
+  lastUpdatedMs: number | null;
+  /** `Date.now()` at render time. */
+  nowMs: number;
+}
+
+export function resolveRoundPageState(input: RoundPageStateInput): RoundPageState {
+  if (input.hasRound) return "live";
+  // Never fetched successfully, still fetching, or the last answer is
+  // too old to claim anything about the current round.
+  if (input.loading) return "checking";
+  if (input.lastUpdatedMs === null) return "checking";
+  if (isRoundDataStale(input.lastUpdatedMs, input.nowMs)) return "checking";
+  return "gap";
 }

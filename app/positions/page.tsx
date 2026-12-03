@@ -17,6 +17,7 @@ import {
   ACTIVITY_SIGS_TIMEOUT_MS,
   ACTIVITY_TX_CONCURRENCY,
   ACTIVITY_TX_TIMEOUT_MS,
+  activitySectionState,
   unknownSigs,
   withTimeout,
 } from "../../lib/activityFetch";
@@ -493,6 +494,15 @@ export default function PositionsPage() {
   // 10-minute blank. The local log still renders immediately.
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
   const [activityLoading, setActivityLoading] = useState(false);
+  // §37 — whether the first Activity load has COMPLETED (local log +
+  // the on-chain attempt, success or failure). Before that the section
+  // must show a loading state, never "No trades yet": on first paint
+  // activity is [] and activityLoading is false (the load only starts
+  // once the wallet is known), so the empty state flashed while the
+  // wallet — and the history — was still loading. The positions list
+  // above already has this right (posState starts "pending" and only
+  // a successful read sets "loaded"); Activity gets the same rule.
+  const [activityLoaded, setActivityLoaded] = useState(false);
   const [activityOnchainOk, setActivityOnchainOk] = useState<boolean | null>(null);
   const [activityError, setActivityError] = useState<string | null>(null);
   const [activityCapped, setActivityCapped] = useState(false);
@@ -571,6 +581,9 @@ export default function PositionsPage() {
       setActivityError(e instanceof Error ? e.message : "Could not read on-chain history.");
     } finally {
       setActivityLoading(false);
+      // §37 — the first load has completed (success or failure): only
+      // now may the section say "No trades yet".
+      setActivityLoaded(true);
     }
   }, [publicKey, liveMarkets]);
 
@@ -1009,7 +1022,11 @@ export default function PositionsPage() {
             {activityError ? ` (${activityError})` : ""}
           </p>
         )}
-        {activityLoading && activity.length === 0 ? (
+        {/* §37 — the empty state only after a confirmed empty read:
+            activitySectionState returns "loading" until the first load
+            completes, so "No trades yet" can never flash while the
+            wallet/history is still loading. */}
+        {activitySectionState({ loaded: activityLoaded, count: activity.length }) === "loading" ? (
           <p>Loading activity…</p>
         ) : activity.length === 0 ? (
           <p className="small">

@@ -42,7 +42,28 @@ export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promis
 }
 
 /**
- * Which signatures still need a transaction fetch: the ones the local
+ * §37 — what the Activity section shows. The section must never say
+ * "No trades yet" before it has actually READ anything: on first
+ * paint `activity` is [] and `activityLoading` is false (the load
+ * only starts once the wallet is known), so the empty state flashed
+ * while the wallet — and the history — was still loading. The empty
+ * state is only honest after the first load completes (local log +
+ * the on-chain attempt, success or failure); until then it is a
+ * loading state. Pure, so the regression test can drive it.
+ */
+export type ActivitySectionState = "loading" | "empty" | "list";
+
+export function activitySectionState(input: {
+  /** True once the first loadActivity run has finished. */
+  loaded: boolean;
+  /** Entries known so far (local log + on-chain so far). */
+  count: number;
+}): ActivitySectionState {
+  if (!input.loaded) return "loading";
+  return input.count === 0 ? "empty" : "list";
+}
+
+/** Which signatures still need a transaction fetch: the ones the local
  * log does not already describe. A logged trade is shown from the log
  * at once — re-reading its transaction adds nothing. Capped, so one
  * load is bounded no matter how long the wallet's history is.

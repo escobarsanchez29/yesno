@@ -62,3 +62,25 @@ export function toRawCoins(amount: number): number {
 export function fromRawCoins(raw: number): number {
   return raw / 1_000_000;
 }
+
+/**
+ * §37 — the ticket's amount follows the default-amount setting until
+ * the user edits it. The ticket's useState initializer runs on the
+ * FIRST render — and during hydration that render still sees the
+ * SERVER settings snapshot (lib/settings getServerSnapshot returns the
+ * defaults, defaultAmount 10); the stored setting (e.g. 25) only
+ * arrives after hydration, when the initializer has already run once
+ * and will never run again. So a fresh load always started at 10
+ * while a client-side navigation (settings already loaded when the
+ * ticket mounted) started at 25 — the §36 click-test's round ticket
+ * at 10 vs the btc-65k ticket at 25. The ticket re-reads the setting
+ * while untouched; the first chip tap or keystroke marks it touched
+ * and the user's own amount is never overwritten.
+ */
+export function defaultAmountText(
+  amountText: string,
+  defaultAmount: number,
+  touched: boolean,
+): string {
+  return touched ? amountText : String(defaultAmount);
+}

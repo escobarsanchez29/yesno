@@ -11,6 +11,10 @@
  *   Before a tick counts as failed it gets two short in-tick retries
  *   (§30): each page's market tick is one RPC call, and one 429 would
  *   otherwise kill the whole tick including the freshness stamp.
+ * - §37: each attempt races its load against a 20s ceiling
+ *   (TICK_ATTEMPT_TIMEOUT_MS). A hung RPC read must never stall the
+ *   tick: without the ceiling one hung read killed the whole loop for
+ *   ~9 minutes in the §36 click-test, freezing the freshness stamp.
  * - Polling pauses while the tab is hidden, and reloads immediately when
  *   the tab becomes visible again or the window regains focus.
  * - `refresh()` reloads right now (call it after a trade) and restarts
@@ -75,6 +79,24 @@ export interface PollOptions {
  * was healthy from a clean IP (the shared cloud-browser egress IP is
  * what gets throttled). Recovery is now bounded by ~15s after the RPC
  * answers again. */
+/** §37 — ceiling for ONE load attempt inside a tick. The §36 click-test
+ * froze the live price for ~9 minutes ("Live · updated 21:24:45"
+ * until 21:33:59) during round #138 despite the claimed 15s poll:
+ * `fetchMarketViews` goes through the web3.js Connection, which has
+ * NO request timeout anywhere in its chain (no AbortController, no
+ * timeout in lib/solana.ts) — one hung/tarpitted RPC read never
+ * resolves and never rejects, so the tick never reaches the `finally`
+ * that schedules the next poll and the loop is dead for that page
+ * instance until a focus/refresh event starts a second tick. This is
+ * the same bug class §36 fixed for the Worker fetch (10s abort), but
+ * it was never fixed for the market poll. Each attempt now races its
+ * load against this ceiling: a hung read counts as a failed attempt,
+ * the tick retries with a fresh RPC call, and the loop always
+ * self-heals. Worst case a tick now lasts 3 attempts × 20s + 2 × 2s
+ * gaps ≈ 64s, and the next tick is scheduled from there — bounded,
+ * never infinite. 20s is generous for a read that normally answers
+ * in 1–3s; a slower-but-alive RPC still gets its chance. */
+export const TICK_ATTEMPT_TIMEOUT_MS = 20_000;
 /** §30 — attempts per tick before the tick counts as failed (see
  * attemptWithRetries). */
 const MAX_TICK_ATTEMPTS = 3;
@@ -99,6 +121,59 @@ const MAX_FAST_RETRIES = 8;
 const AWAITING_MAX_DELAY_MS = 10_000;
 
 /**
+ * §37 — race a promise against a timeout. The timeout only settles
+ * the RACE: the underlying request keeps running in the background,
+ * and if it later resolves its state writes still land (guarded by
+ * each page's sequence guard, so a late view can never overwrite a
+ * newer one). Promise.race subscribes to the original promise, so a
+ * later rejection of it is handled — no unhandled-rejection noise.
+ * Exported for the §37 regression test.
+ */
+export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`timed out after ${ms}ms`)),
+      ms,
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+/**
+ * §37 — the delay before the next poll, extracted pure from the tick
+ * below so scripts/test-round-37.cjs can drive it without React. The
+ * rule is unchanged from §27–§29: a success restarts the normal
+ * interval (the backoff resets); the first failure retries fast (3s);
+ * while awaiting a round resolution failures keep retrying in 3s
+ * (bounded to 8, then capped at 10s); otherwise the backoff doubles
+ * but never passes one poll interval (15s) — a storm that lasts
+ * minutes must never silence a live page for minutes at a time.
+ */
+export interface PollDelayInput {
+  /** The tick just finished succeeded. */
+  ok: boolean;
+  /** Consecutive failed ticks including this one (0 while live). */
+  failures: number;
+  /** This page is waiting on a round resolution. */
+  awaiting: boolean;
+  /** The normal poll interval. */
+  intervalMs: number;
+}
+
+export function nextPollDelay(input: PollDelayInput): number {
+  const { ok, failures, awaiting, intervalMs } = input;
+  if (ok) return intervalMs;
+  if (failures === 1) return 3_000;
+  if (awaiting) {
+    return failures <= MAX_FAST_RETRIES ? 3_000 : AWAITING_MAX_DELAY_MS;
+  }
+  return Math.min(intervalMs * 2 ** failures, MAX_DELAY_MS);
+}
+
+/**
  * §30 — run one tick's load with short in-tick retries. Each page's
  * market tick is a SINGLE RPC call (one getMultipleAccountsInfo via
  * fetchMarketViews), so one 429 kills the whole tick including the
@@ -121,11 +196,16 @@ export async function attemptWithRetries(
   gapMs = TICK_RETRY_GAP_MS,
   isStopped: () => boolean = () => false,
   isHidden: () => boolean = () => false,
+  attemptTimeoutMs = TICK_ATTEMPT_TIMEOUT_MS,
 ): Promise<boolean> {
   for (let i = 1; i <= attempts; i++) {
     if (isStopped()) return false;
     try {
-      await load();
+      // §37 — one hung RPC read must never stall the tick (see
+      // TICK_ATTEMPT_TIMEOUT_MS): the attempt races its load against
+      // the ceiling, so a read that never answers counts as a failed
+      // attempt and the next attempt starts a fresh RPC call.
+      await withTimeout(load(), attemptTimeoutMs);
       return true;
     } catch {
       if (i >= attempts || isHidden() || isStopped()) return false;
@@ -194,31 +274,21 @@ export function usePolling(
       failuresRef.current += 1;
       setFailures(failuresRef.current);
     }
-    // First failure retries fast (3s, §20 finding #8): the first read is
-    // the one that unblocks the page (prices, Buy button), and the public
-    // RPC usually answers a single retry — waiting 30s for it leaves the
-    // user staring at a dead Buy button. Backoff only bites from the
-    // second failure on, capped at one poll interval (§29) — UNLESS this page
-    // is waiting on a round resolution (§27): then a failed poll keeps
-    // retrying in 3s (bounded, see PollOptions) so the outcome shows up
-    // seconds after the RPC recovers instead of a minute or two later,
-    // when another page may already show it. §28: the 3s phase is still
-    // bounded to 8 failures, but while awaiting the backoff after that
-    // is CAPPED at 10s instead of resuming the longer ladder — round
-    // 12's storm lasted minutes, the 8 fast retries burned in ~24s,
-    // and /positions then sat silent for ~2 minutes at a time, showing
-    // the resolution 4m27s after it landed on-chain.
+    // The next delay follows the §27–§29 rule, now in nextPollDelay
+    // (extracted pure, §37): first failure retries fast (3s, §20
+    // finding #8 — the first read unblocks the page), a success
+    // restarts the normal interval, and the backoff never passes one
+    // poll interval (§29). See nextPollDelay's comment for the
+    // awaiting-resolution branch.
     const awaiting = fastRetryRef.current?.() ?? false;
-    const delay = ok
-      ? intervalMs
-      : failuresRef.current === 1
-        ? 3_000
-        : awaiting
-          ? failuresRef.current <= MAX_FAST_RETRIES
-            ? 3_000
-            : AWAITING_MAX_DELAY_MS
-          : Math.min(intervalMs * 2 ** failuresRef.current, MAX_DELAY_MS);
-    scheduleRef.current(delay);
+    scheduleRef.current(
+      nextPollDelay({
+        ok,
+        failures: failuresRef.current,
+        awaiting,
+        intervalMs,
+      }),
+    );
   };
 
   scheduleRef.current = (delay: number) => {

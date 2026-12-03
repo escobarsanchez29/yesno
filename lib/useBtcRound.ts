@@ -8,16 +8,21 @@
  * market address, start price, times); writes happen only through the
  * Cloudflare API from the round script, never from the browser.
  *
- * Polls every 15s with the same heartbeat as the market data. Returns
- * null while no round is live (Worker down, or between rounds) — callers
- * must handle that with an honest "no round right now" state, never a
- * fake price.
+ * Polls every 15s with the same heartbeat as the market data — except
+ * while there is NO live round to show (§37: the first load, the
+ * genuine between-rounds gap, and the rollover watch after the known
+ * round has ended), when it re-fetches every 3s so a newly published
+ * round appears within seconds instead of a full poll cycle later.
+ * Returns null while no round is live (Worker down, or between
+ * rounds) — callers must handle that with an honest "no round right
+ * now" state, never a fake price.
  */
 "use client";
 
 import { useEffect, useRef, useState } from "react";
 import { ROUNDS_URL } from "./constants";
 import {
+  ROUND_FAST_POLL_MS,
   ROUND_FETCH_TIMEOUT_MS,
   isRoundDataStale,
 } from "./roundExpired";
@@ -96,11 +101,46 @@ export function selectLastRound(
   );
 }
 
+/**
+ * §37 — how long the round hook waits before re-fetching the Worker
+ * after a fetch (success or failure). Pure, so scripts/test-round-37.cjs
+ * can drive it without React.
+ *
+ * The §36 click-test's 1–2 min rollover lag: the hook always waited
+ * the full 15s poll, and a hung first fetch (10s abort) + that 15s
+ * wait stretched the wrong first-load placeholder to ~20s. The delay
+ * now follows the state of the round, not the outcome of the fetch:
+ *  - no current round (first load, a failed first fetch, or the
+ *    genuine between-rounds gap) → 3s: watch closely for the next
+ *    round instead of idling a full cycle with nothing to show;
+ *  - the known round has ended but the Worker still serves it (the
+ *    cron publishes the replacement later) → 3s: the rollover watch,
+ *    so the page flips within seconds of the publish;
+ *  - a live round → the normal heartbeat. A failed fetch while a live
+ *    round is known also waits the normal interval (§36: keep the last
+ *    known round, don't hammer the Worker for a round we already have).
+ */
+export function nextRoundPollDelay(input: {
+  round: BtcRound | null;
+  pollMs: number;
+  nowMs: number;
+}): number {
+  const { round, pollMs, nowMs } = input;
+  if (!round) return ROUND_FAST_POLL_MS;
+  if (round.endsAt * 1000 <= nowMs) return ROUND_FAST_POLL_MS;
+  return pollMs;
+}
+
 export function useBtcRound(pollMs = 15_000): RoundState {
   const [round, setRound] = useState<BtcRound | null>(null);
   const [history, setHistory] = useState<BtcRound[]>([]);
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
+  // §37 — the latest known round, mirrored in a ref so the poll
+  // scheduler inside the effect below always reads the CURRENT round
+  // (not the one captured when the effect first ran): the next delay
+  // depends on whether that round has ended (see nextRoundPollDelay).
+  const roundRef = useRef<BtcRound | null>(null);
   // §36 — manual refresh trigger: bumping it re-runs the effect below,
   // which fetches immediately instead of waiting for the next tick.
   const [refreshTick, setRefreshTick] = useState(0);
@@ -164,6 +204,7 @@ export function useBtcRound(pollMs = 15_000): RoundState {
         };
         if (!cancelled) {
           setRound(data.round ?? null);
+          roundRef.current = data.round ?? null;
           setLastUpdated(Date.now());
           // Merge what the Worker says with what this browser has seen.
           const fetched = Array.isArray(data.history) ? data.history : [];
@@ -189,7 +230,20 @@ export function useBtcRound(pollMs = 15_000): RoundState {
         clearTimeout(timeoutId);
         if (!cancelled) {
           setLoading(false);
-          timer = setTimeout(() => void fetchRound(), pollMs);
+          // §37 — the next fetch is scheduled from the CURRENT round
+          // (see nextRoundPollDelay): 3s while there is no live round
+          // to show — first load, a failed first fetch, the genuine
+          // gap, or the rollover watch after the known round ended —
+          // so the page flips to a newly published round within
+          // seconds; the normal heartbeat while a round is live.
+          timer = setTimeout(
+            () => void fetchRound(),
+            nextRoundPollDelay({
+              round: roundRef.current,
+              pollMs,
+              nowMs: Date.now(),
+            }),
+          );
         }
       }
     };

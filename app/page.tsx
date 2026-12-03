@@ -84,17 +84,23 @@ function payoffPreview(v: MarketView | null): string | null {
 function MarketCard({
   m,
   v,
-  loading,
   fav,
   onToggleFav,
 }: {
   m: CuratedMarket;
   v: MarketView | null;
-  loading: boolean;
   fav: boolean;
   onToggleFav: () => void;
 }) {
   const router = useRouter();
+  // §37 — a card with no view shows a skeleton, never the seed price:
+  // every curated market seeds at 50% (seedPriceBps 5000), and the old
+  // `loading && !v` rule suppressed the skeleton on repeat visits
+  // (everLoaded from sessionStorage), so a reload showed every card at
+  // a fake 50% until the first poll landed. The seed is NOT a
+  // last-known price — it is the market-creation default — so it must
+  // never render as a price. `pct` below is only displayed when `v`
+  // exists; the skeleton branch shows no number at all.
   const pct = v ? v.yesPct : m.seedPriceBps / 100;
   const flash = useFlash(pct);
   // §31 — the card's outcome consults the resolved latch
@@ -112,8 +118,10 @@ function MarketCard({
   // card itself must not re-render every second.
   const payoff = cardOutcome.resolved ? null : payoffPreview(v);
   // Loading state is a skeleton shimmer — never a misleading placeholder
-  // price (a seed 50% shown as if it were the live price).
-  const showSkeleton = loading && !v;
+  // price (a seed 50% shown as if it were the live price). §37: the
+  // skeleton shows whenever there is no view at all, not only while
+  // the global `loading` flag is set — see the note at `pct` above.
+  const showSkeleton = !v;
   // YES + NO always sum to 100% in this AMM (the two tokens are
   // complementary) — the NO pill shows 100 − YES, never a second number
   // from a different source.
@@ -246,15 +254,15 @@ function MarketCard({
 const MiniCard = memo(function MiniCard({
   m,
   v,
-  loading,
 }: {
   m: CuratedMarket;
   v: MarketView | null;
-  loading: boolean;
 }) {
+  // §37 — no view, no price: the seed 50% must never render (see
+  // MarketCard above). A skeleton shows until the first live read.
   const pct = v ? v.yesPct : m.seedPriceBps / 100;
   const flash = useFlash(pct);
-  const showSkeleton = loading && !v;
+  const showSkeleton = !v;
   return (
     <Link className="mini" href={`/market/${m.id}`}>
       <span className="mini-top">
@@ -289,16 +297,16 @@ const MiniCard = memo(function MiniCard({
 const LiveCard = memo(function LiveCard({
   m,
   v,
-  loading,
   label,
   endsAt,
 }: {
   m: CuratedMarket;
   v: MarketView | null;
-  loading: boolean;
   label: string;
   endsAt?: number;
 }) {
+  // §37 — no view, no price: the seed 50% must never render (see
+  // MarketCard above). A skeleton shows until the first live read.
   const pct = v ? v.yesPct : m.seedPriceBps / 100;
   const flash = useFlash(pct);
   // §22 finding #5: never show a fake "Ended" — without live data the
@@ -306,7 +314,7 @@ const LiveCard = memo(function LiveCard({
   // market has one (daily / ending-soon); the round's static endsAt is 0
   // on purpose, so no view + no endsAt means "Loading…", not "Ended".
   const endsAtSec = endsAt ?? (m.endsAt > 0 ? m.endsAt : 0);
-  const showSkeleton = loading && !v;
+  const showSkeleton = !v;
   return (
     <Link className="live-card" href={`/market/${m.id}`}>
       <span className="live-top">
@@ -343,12 +351,15 @@ const LiveCard = memo(function LiveCard({
 function MarketOfTheDay({
   m,
   v,
-  loading,
 }: {
   m: CuratedMarket;
   v: MarketView | null;
-  loading: boolean;
 }) {
+  // §37 — no view, no price: the seed 50% must never render (see
+  // MarketCard above). The odds, the bar and the sparkline's "current"
+  // point all stay placeholders until a real read lands; the
+  // sparkline's current point falls back to the last RECORDED point
+  // (real data), never the seed.
   const pct = v ? v.yesPct : m.seedPriceBps / 100;
   const flash = useFlash(pct);
   // §26 — tick every second from the fixed end time. §36 P1 — the tick
@@ -357,6 +368,7 @@ function MarketOfTheDay({
   // History recorded while browsing (home poll records every market) —
   // the sparkline is empty until a few points exist, and says so.
   const points = useMemo(() => getPricePoints(m.id), [v, m.id]);
+  const sparkCurrent = v ? pct : (points.length > 0 ? points[points.length - 1].pct : pct);
   return (
     <section className="card motd">
       <span className="motd-badge">Market of the day</span>
@@ -367,7 +379,7 @@ function MarketOfTheDay({
           <h3 style={{ margin: "0 0 8px", fontSize: 19, lineHeight: 1.3 }}>{m.question}</h3>
         </div>
       </div>
-      {loading && !v ? (
+      {!v ? (
         <div className="odds">
           <span className="skeleton" style={{ minWidth: 110, minHeight: 32 }}>
             &nbsp;
@@ -379,11 +391,17 @@ function MarketOfTheDay({
           <span className="lbl">chance of YES</span>
         </div>
       )}
-      <div className="bar">
-        <div style={{ width: `${Math.max(1, Math.min(100, pct))}%` }} />
-      </div>
+      {!v ? (
+        <div className="bar">
+          <div style={{ width: "50%", background: "#e8e6e1" }} />
+        </div>
+      ) : (
+        <div className="bar">
+          <div style={{ width: `${Math.max(1, Math.min(100, pct))}%` }} />
+        </div>
+      )}
       {points.length >= 2 || v ? (
-        <Sparkline points={points} current={pct} />
+        <Sparkline points={points} current={sparkCurrent} />
       ) : (
         <p className="small">
           Price history builds up while you watch this market — check back
@@ -417,7 +435,7 @@ export default function Home() {
   }, [sort]);
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const { refresh, publicKey } = wallet;
-  const { round, history } = useBtcRound();
+  const { round, history, loading: roundLoading, lastUpdated: roundLastUpdated } = useBtcRound();
   const [views, setViews] = useState<Record<string, MarketView | null>>({});
   // §28 — WHEN the views in state were last read successfully (ms),
   // and a 1-second clock. A view held in state can be minutes old
@@ -433,18 +451,14 @@ export default function Home() {
   const [viewsAt, setViewsAt] = useState(0);
   const nowTick = useNow();
   const [loading, setLoading] = useState(true);
-  // §20 finding #9e (stale-while-revalidate): on a fresh first visit the
-  // cards show a skeleton until the first live read, but every later
-  // visit / navigation back home must keep showing the last-known values
-  // (seed prices) instead of flashing grey skeletons again for ~15s
-  // while the RPC catches up. Persisted for the session.
-  const [everLoaded, setEverLoaded] = useState<boolean>(() => {
-    try {
-      return sessionStorage.getItem("yesno:home-loaded-once") === "1";
-    } catch {
-      return false;
-    }
-  });
+  // §37 — the §20 #9e stale-while-revalidate rule is REMOVED: it kept
+  // showing the "last-known values" on repeat visits, but those values
+  // were the seed prices (every market seeds at 50%), not values ever
+  // read live — so a reload showed every card at a fake 50% until the
+  // first poll landed. Cards now show a skeleton whenever they have no
+  // view at all (see MarketCard), and the poll fires at once on mount,
+  // so the skeleton is brief. A repeat visit briefly skeletoning is
+  // honest; a fake 50% is not.
   const [cat, setCat] = useState<CategoryFilter>("All");
   // "Refresh balance" feedback (audit fix): re-reading balances shows
   // nothing when nothing changed, so the button now confirms briefly.
@@ -554,14 +568,11 @@ export default function Home() {
     // RPC failed — the skeletons vanished and every card fell back to
     // the seed 50% + "Ended" for ~15–20s on a fresh load. While no
     // live data has arrived, the honest state is "still loading".
+    // §37: the cards no longer consult this flag for their skeleton
+    // (they skeleton whenever they have no view), but the "Loading
+    // live prices…" line below still does.
     if (res.some((r) => r !== null)) {
       setLoading(false);
-      setEverLoaded(true);
-      try {
-        sessionStorage.setItem("yesno:home-loaded-once", "1");
-      } catch {
-        // Storage unavailable — the skeleton just shows once more.
-      }
     }
     if (publicKey) void loadPicks();
   }, [livePdas, publicKey, loadPicks, seqGuard]);
@@ -770,6 +781,22 @@ export default function Home() {
         nowTick / 1000 - history[0].endsAt < 20 * 60;
   const showRoundPlaceholder =
     roundMarket !== null && !roundLive && roundEndedRecently;
+  // §37 — the round card must be present from the FIRST paint while the
+  // round is still being checked: before the first Worker fetch lands,
+  // `round` and `history` are both empty, so neither the live card nor
+  // the §36 "next round" placeholder renders and the strip opens with
+  // no round card at all (the §36 click-test's dropped card on reload).
+  // Show a checking placeholder — same card shape, skeleton price, no
+  // fake number — until the Worker has answered at least once
+  // (lastUpdated !== null). A failed first fetch keeps the placeholder
+  // (the hook retries every 3s while no round is known); a successful
+  // answer of "no round" hides it, and the §36 placeholder takes over
+  // when a round has ended recently.
+  const roundUnknown = !round && history.length === 0;
+  const showRoundChecking =
+    roundMarket !== null &&
+    roundUnknown &&
+    (roundLoading || roundLastUpdated === null);
   // §36 P1 — "Market of the day" rotates (lib/marketDiscovery
   // selectDailyMarket): one live Crypto market per local day, never an
   // expired one. The old code hardcoded btc-daily-61000, which ended
@@ -1083,7 +1110,7 @@ export default function Home() {
         </section>
       )}
 
-      {(liveItems.length > 0 || showRoundPlaceholder) && (
+      {(liveItems.length > 0 || showRoundPlaceholder || showRoundChecking) && (
         <section>
           <h2 style={{ margin: "24px 0 0" }}>
             <span className="live-dot" aria-hidden="true" />
@@ -1123,12 +1150,35 @@ export default function Home() {
                 </span>
               </Link>
             )}
+            {/* §37 — placeholder while the round is still being checked:
+                the Worker has not answered yet, so the strip must not
+                open with no round card at all. Same card shape, a
+                skeleton where the price will be, no fake number — it
+                links to the round page. Replaced by the live card (or
+                the §36 placeholder) as soon as the Worker answers. */}
+            {showRoundChecking && roundMarket && (
+              <Link className="live-card" href={`/market/${ROUND_ID}`}>
+                <span className="live-top">
+                  <MarketImage market={roundMarket} size={44} />
+                  <span className="live-q">{roundMarket.question}</span>
+                  <span className="skeleton" style={{ minWidth: 48 }}>
+                    &nbsp;
+                  </span>
+                </span>
+                <span className="live-meta">
+                  <span>
+                    <span className="live-dot" aria-hidden="true" />
+                    BTC 15-min round
+                  </span>
+                  <span className="count-chip">Checking the latest round…</span>
+                </span>
+              </Link>
+            )}
             {liveItems.map((it) => (
               <LiveCard
                 key={it.m.id}
                 m={it.m}
                 v={viewOf(it.m)}
-                loading={loading && !everLoaded}
                 label={it.label}
                 endsAt={it.endsAt}
               />
@@ -1144,7 +1194,7 @@ export default function Home() {
             A new crypto market every day — same shape, fresh level. This one
             ends {formatLocalDateTime(daily.endsAt)} in your local time.
           </p>
-          <MarketOfTheDay m={daily} v={viewOf(daily)} loading={loading && !everLoaded} />
+          <MarketOfTheDay m={daily} v={viewOf(daily)} />
         </section>
       )}
 
@@ -1158,7 +1208,6 @@ export default function Home() {
           <MarketCard
             m={lightning}
             v={viewOf(lightning)}
-            loading={loading && !everLoaded}
             fav={isFavorite(lightning.id)}
             onToggleFav={() => toggleFavorite(lightning.id)}
           />
@@ -1253,7 +1302,7 @@ export default function Home() {
             <h3>Ending soon</h3>
             <div className="strip-row">
               {endingSoon.map((m) => (
-                <MiniCard key={m.id} m={m} v={viewOf(m)} loading={loading && !everLoaded} />
+                <MiniCard key={m.id} m={m} v={viewOf(m)} />
               ))}
             </div>
           </div>
@@ -1266,7 +1315,7 @@ export default function Home() {
             </p>
             <div className="strip-row">
               {mostActive.map((m) => (
-                <MiniCard key={m.id} m={m} v={viewOf(m)} loading={loading && !everLoaded} />
+                <MiniCard key={m.id} m={m} v={viewOf(m)} />
               ))}
             </div>
           </div>
@@ -1276,13 +1325,13 @@ export default function Home() {
             <h3>New</h3>
             <div className="strip-row">
               {newest.map((m) => (
-                <MiniCard key={m.id} m={m} v={viewOf(m)} loading={loading && !everLoaded} />
+                <MiniCard key={m.id} m={m} v={viewOf(m)} />
               ))}
             </div>
           </div>
         )}
 
-        {loading && !everLoaded && liveCount > 0 && <p>Loading live prices…</p>}
+        {loading && liveCount > 0 && <p>Loading live prices…</p>}
         {!loading && filtered.length === 0 && (
           <section className="card">
             {query.trim() !== "" ? (
@@ -1332,7 +1381,6 @@ export default function Home() {
             key={m.id}
             m={m}
             v={viewOf(m)}
-            loading={loading && !everLoaded}
             fav={isFavorite(m.id)}
             onToggleFav={() => toggleFavorite(m.id)}
           />
