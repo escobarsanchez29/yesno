@@ -195,9 +195,19 @@ async function main() {
         return g !== null && g.round === 137;
       })(),
     );
+    // §39 — the re-poll now passes the fast first-read plan
+    // (FIRST_READ_*, lib/usePolling.ts): the §38 click-test showed
+    // the new round's first price taking ~1 min to land because the
+    // rollover tick was the normal 3 × 20s plan. The behaviour this
+    // check pins — reset the view + re-poll the moment the pda
+    // changes — is unchanged; only the attempt plan changed, so the
+    // check now asserts the fast-plan call instead of the bare one.
     check(
       "page resets view + re-polls the moment the round pda changes",
-      SRC.includes("if (pda) void pollRefresh();"),
+      SRC.includes("if (pda) void pollRefresh({") &&
+        SRC.includes("timeoutMs: FIRST_READ_ATTEMPT_TIMEOUT_MS") &&
+        SRC.includes("attempts: FIRST_READ_ATTEMPTS") &&
+        SRC.includes("gapMs: FIRST_READ_RETRY_GAP_MS"),
     );
   }
 

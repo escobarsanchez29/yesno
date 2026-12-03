@@ -39,7 +39,7 @@ import {
   type MarketView,
 } from "../../lib/solana";
 import { useBtcRound } from "../../lib/useBtcRound";
-import { usePolling } from "../../lib/usePolling";
+import { TICK_ATTEMPT_TIMEOUT_MS, usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
 import { FreshnessLine } from "../../lib/FreshnessLine";
 import {
@@ -197,23 +197,51 @@ export default function PositionsPage() {
    * after a real trade. Now the positions read has its own state, its
    * own error, and fires the moment the wallet is known.
    */
+  // §39 — sequence guard for this read alone (same class as §31):
+  // the wallet effect, the detached poll call and Try again can all
+  // fire a positions read at once; only the newest one's answer may
+  // land, or a slow pre-trade read could overwrite a fast
+  // post-trade one.
+  const posSeqRef = useRef(0);
   const loadPositions = useCallback(async () => {
     if (!publicKey) return;
+    const seq = ++posSeqRef.current;
     try {
-      const pos = await fetchAllPositions(publicKey, liveMarkets);
+      // §39 — the read races its own ceiling: a hung
+      // getMultipleAccountsInfo used to leave this promise pending
+      // forever (and, while the read rode inside the poll tick,
+      // veto the whole tick — the §38 veto pattern: the §38
+      // click-test's /positions stamp froze ~5 min, 00:10:03 →
+      // 00:15:04, even though the market reads were succeeding).
+      const pos = await withTimeout(
+        fetchAllPositions(publicKey, liveMarkets),
+        TICK_ATTEMPT_TIMEOUT_MS,
+        "positions",
+      );
+      if (seq !== posSeqRef.current) return;
       const pnext: Record<string, { yes: number; no: number }> = {};
       pos.forEach((p) => (pnext[p.id] = { yes: p.yes, no: p.no }));
       setPositions(pnext);
       setPosError(null);
       setPosState("loaded");
     } catch (e) {
+      if (seq !== posSeqRef.current) return;
       // A failed positions read is NOT "no positions" — say so, and
       // offer a retry, instead of showing the empty state.
       console.warn("positions read failed", e);
       setPosError(
         e instanceof Error ? e.message : "Could not read your positions.",
       );
-      setPosState("error");
+      // §39 — a failed REFRESH must never wipe rows already loaded:
+      // the §38 click-test showed a failed background refresh
+      // replacing the whole positions list with "Couldn't load your
+      // positions" (and all Activity entries with "Loading
+      // activity…") even though the shares were safe on-chain and
+      // the entries returned on their own ~40s later. Only a read
+      // that never succeeded goes to the error card; a refresh
+      // failure keeps the last good rows on screen and the error is
+      // a small note below (see the render).
+      setPosState((prev) => (prev === "loaded" ? "loaded" : "error"));
     }
   }, [liveMarkets, publicKey]);
 
@@ -227,6 +255,16 @@ export default function PositionsPage() {
   // load throws when the markets could not be read; a failed positions
   // read is non-fatal (it has its own state above) and retried on the
   // next poll.
+  // §39 — the positions read rides OUTSIDE the market tick (the same
+  // veto class §38 fixed on the round page): the old `await
+  // loadPositions()` inside this load let one slow/hung positions
+  // read veto the whole tick, so the stamp froze even though the
+  // market read had succeeded — the §38 click-test's ~5 min
+  // /positions stamp freeze (00:10:03 → 00:15:04). The market read
+  // alone decides the tick, exactly like home's `void loadPicks()`;
+  // the positions land whenever their own read answers (own 20s
+  // ceiling, stale answers dropped by the sequence guard in
+  // loadPositions), and the next poll retries them.
   // §27 — whether this page is waiting on a round resolution (an ended
   // row whose on-chain outcome is not confirmed yet). Kept in a ref
   // because usePolling is called before `rows` is computed below; the
@@ -246,7 +284,9 @@ export default function PositionsPage() {
     // §28 — stamp the read: only views this fresh may be frozen.
     setViewsAt(Date.now());
     setViews(next);
-    if (publicKey) await loadPositions();
+    // §39 — detached (see the comment above `load`): the positions
+    // read must never veto the market tick.
+    if (publicKey) void loadPositions();
   }, [liveMarkets, publicKey, loadPositions, seqGuard]);
   const {
     lastUpdated,
@@ -953,6 +993,17 @@ export default function PositionsPage() {
         </section>
       ) : (
         <>
+          {/* §39 — a failed positions REFRESH leaves this note instead
+              of wiping the rows above: the last good shares stay on
+              screen (see loadPositions), and this says so honestly.
+              Only shown while rows are actually on screen. */}
+          {posError && rows.length > 0 && (
+            <p className="small">
+              Couldn&apos;t refresh your positions just now — showing the
+              shares already loaded.
+              {` (${posError})`}
+            </p>
+          )}
           <section className="card">
             <p>
               <strong>{rows.length} market{rows.length > 1 ? "s" : ""}</strong> · worth about{" "}
@@ -1095,8 +1146,24 @@ export default function PositionsPage() {
         </p>
         {activityOnchainOk === false && (
           <p className="small">
-            Could not read on-chain history just now — showing the trades
-            already loaded. Retrying in the background.
+            {/* §39 — the note may only claim "showing the trades
+                already loaded" when entries ARE on screen: the §38
+                click-test showed this note above an empty "Loading
+                activity…" section (a pending background retry hid
+                the loaded entries — see the render below), so the
+                claim was false at that moment. With no entries
+                loaded yet it says so honestly instead. */}
+            {activity.length > 0 ? (
+              <>
+                Could not read on-chain history just now — showing the trades
+                already loaded. Retrying in the background.
+              </>
+            ) : (
+              <>
+                Could not read on-chain history just now — no trades loaded
+                yet. Retrying in the background.
+              </>
+            )}
             {activityError ? ` (${activityError})` : ""}
           </p>
         )}
@@ -1106,8 +1173,15 @@ export default function PositionsPage() {
             wallet/history is still loading. §38 — a pending background
             retry counts as still loading too: after a failed first
             load the section must not declare "No trades yet" while a
-            retry is still to come. */}
-        {activitySectionState({ loaded: activityLoaded && !activityRetryPending, count: activity.length }) === "loading" ? (
+            retry is still to come. §39 — but the loading branch must
+            NEVER hide entries already on screen: the §38 click-test
+            showed a failed background refresh replacing all 6
+            Activity entries with "Loading activity…" (the retry-
+            pending flag forced the loading branch even though the
+            entries were still in state), while the note above
+            claimed they were "already loaded". The loading branch
+            now renders only when there is nothing to show. */}
+        {activity.length === 0 && activitySectionState({ loaded: activityLoaded && !activityRetryPending, count: activity.length }) === "loading" ? (
           <p>Loading activity…</p>
         ) : activity.length === 0 ? (
           <p className="small">

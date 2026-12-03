@@ -27,6 +27,9 @@ import {
   usePolling,
   withTimeout,
   TICK_ATTEMPT_TIMEOUT_MS,
+  FIRST_READ_ATTEMPT_TIMEOUT_MS,
+  FIRST_READ_ATTEMPTS,
+  FIRST_READ_RETRY_GAP_MS,
 } from "../../../lib/usePolling";
 import { FreshnessLine } from "../../../lib/FreshnessLine";
 import { minOutput, postTradePrice, postTradePriceFromState, quoteSwap, quoteSwapFromState, type MarketState, type SwapQuote } from "../../../lib/pm-amm-helpers";
@@ -433,12 +436,27 @@ export default function MarketClient({ id }: { id: string }) {
 
   // A new BTC round has a new pda — drop the old round's view/position
   // and fetch the new one at once instead of waiting for the next tick.
+  // §39 — the fetch uses the fast first-read attempt plan
+  // (lib/usePolling.ts FIRST_READ_*): the §38 click-test showed the
+  // new round's first price taking ~1 min to land (round #148
+  // published 00:09, still "Loading live price…" at 00:10, stamp
+  // frozen since 00:08:40) because the rollover tick was the normal
+  // 3 × 20s plan — one tick can take ~64s in a 429 storm — and this
+  // refresh ran a SECOND tick concurrently with the scheduled one.
+  // The fast plan (5 attempts × 8s, 1s gaps) lands the first price
+  // in under a second when the RPC answers, and single-flight
+  // polling (usePolling) keeps it to one tick at a time, so the
+  // "Updating…" line stays honest while the read is in flight.
   useEffect(() => {
     if (!isRound) return;
     setView(null);
     setPosition(null);
     setPrevView(null);
-    if (pda) void pollRefresh();
+    if (pda) void pollRefresh({
+      timeoutMs: FIRST_READ_ATTEMPT_TIMEOUT_MS,
+      attempts: FIRST_READ_ATTEMPTS,
+      gapMs: FIRST_READ_RETRY_GAP_MS,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pda?.toBase58()]);
 

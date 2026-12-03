@@ -41,8 +41,127 @@ export interface PollState {
    * refresh lands — the UI can say "Updating…" instead of looking
    * frozen at the old timestamp. */
   refreshing: boolean;
-  /** Reload now and restart the schedule (use after a trade). */
-  refresh: () => Promise<void>;
+  /** Reload now and restart the schedule (use after a trade). §39 —
+   * an optional attempt plan: a caller that needs a fast first read
+   * (a newly published round) passes the FIRST_READ_* plan instead
+   * of the normal 3 × 20s tick. */
+  refresh: (opts?: TickAttemptOptions) => Promise<void>;
+}
+
+/** §39 — attempt plan for ONE tick. The normal plan is 3 attempts ×
+ * 20s with 2s gaps (worst case ~64s — the §36/§37 self-heal); a
+ * caller that needs a fast first read passes a shorter ceiling with
+ * more attempts and shorter gaps, so a fresh RPC call starts sooner
+ * after the shared-IP 429 storm clears instead of waiting out a
+ * 20s ceiling on a call that already burned its web3.js retries. */
+export interface TickAttemptOptions {
+  /** Ceiling for ONE load attempt inside the tick (ms). */
+  timeoutMs?: number;
+  /** Attempts per tick before the tick counts as failed. */
+  attempts?: number;
+  /** Gap between attempts inside one tick (ms). */
+  gapMs?: number;
+}
+
+/** §39 — fast first read for a newly published BTC round. The §38
+ * click-test showed the new round's first price taking ~1 min to
+ * land (round #148 published 00:09, still "Loading live price…" at
+ * 00:10, stamp frozen since 00:08:40): the tick that ran at the
+ * rollover was the NORMAL 3 × 20s plan, so one tick could take
+ * ~64s in a 429 storm — and the pda-change refresh ran a SECOND
+ * tick concurrently with the scheduled one, doubling the RPC load
+ * in the storm. A healthy read answers in <1s (§38 probe: 46–
+ * 711ms); a stormed call burns ~16s in web3.js' own 429 retries
+ * and then throws, so an 8s ceiling aborts a doomed call early and
+ * buys more fresh lottery tickets: 5 attempts in 44s worst case
+ * instead of 3 in 64s, and typically the first attempt lands in
+ * under a second. */
+export const FIRST_READ_ATTEMPT_TIMEOUT_MS = 8_000;
+export const FIRST_READ_ATTEMPTS = 5;
+export const FIRST_READ_RETRY_GAP_MS = 1_000;
+
+/**
+ * §39 — worst-case wall time of one tick under a given attempt plan:
+ * attempts × ceiling + gaps between them. Pure, so
+ * scripts/test-round-39.cjs can drive it without React. The fast
+ * first-read plan must stay well under the normal tick's budget.
+ */
+export function tickAttemptBudgetMs(opts: TickAttemptOptions = {}): number {
+  const attempts = opts.attempts ?? MAX_TICK_ATTEMPTS;
+  const timeoutMs = opts.timeoutMs ?? TICK_ATTEMPT_TIMEOUT_MS;
+  const gapMs = opts.gapMs ?? TICK_RETRY_GAP_MS;
+  return attempts * timeoutMs + Math.max(attempts - 1, 0) * gapMs;
+}
+
+/** Worst-case wall time of the fast first-read tick (5 × 8s + 4 × 1s). */
+export function firstReadAttemptBudgetMs(): number {
+  return tickAttemptBudgetMs({
+    timeoutMs: FIRST_READ_ATTEMPT_TIMEOUT_MS,
+    attempts: FIRST_READ_ATTEMPTS,
+    gapMs: FIRST_READ_RETRY_GAP_MS,
+  });
+}
+
+/**
+ * §39 — one tick at a time. A refresh requested while a tick is
+ * running does NOT start a second tick: the rollover used to run
+ * the pda-change refresh concurrently with the scheduled tick (2
+ * ticks × N calls in a 429 storm), and the boolean `refreshing`
+ * flag then lied — the first tick to finish set it false while the
+ * second was still in flight, so the freshness line showed a stale
+ * time as if nothing were loading. Requests that arrive mid-tick
+ * coalesce into exactly ONE follow-up run with the LATEST options
+ * (so a fast first-read refresh queued behind a scheduled tick
+ * still runs with the fast plan), and the returned promise
+ * resolves when that follow-up run finishes. Pure (no React), so
+ * scripts/test-round-39.cjs can drive it without a hook.
+ */
+export function createTickCoalescer(
+  run: (opts?: TickAttemptOptions) => Promise<void>,
+): { request: (opts?: TickAttemptOptions) => Promise<void> } {
+  let running: Promise<void> | null = null;
+  let pending: {
+    opts?: TickAttemptOptions;
+    resolve: () => void;
+    promise: Promise<void>;
+  } | null = null;
+  const request = (opts?: TickAttemptOptions): Promise<void> => {
+    if (running) {
+      if (pending) {
+        // Already a follow-up queued — latest options win, same run.
+        pending.opts = opts;
+        return pending.promise;
+      }
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      pending = { opts, resolve, promise };
+      return promise;
+    }
+    running = (async () => {
+      try {
+        await run(opts);
+      } catch {
+        // The tick reports its own failure via poll state; a throw
+        // must never kill the chain or strand a queued follow-up.
+      }
+      while (pending) {
+        const next = pending;
+        pending = null;
+        try {
+          await run(next.opts);
+        } catch {
+          // Same as above: never strand the queue.
+        }
+        next.resolve();
+      }
+    })().finally(() => {
+      running = null;
+    });
+    return running;
+  };
+  return { request };
 }
 
 export interface PollOptions {
@@ -263,9 +382,16 @@ export function usePolling(
   const stoppedRef = useRef(false);
 
   const scheduleRef = useRef<(delay: number) => void>(() => {});
-  const tickRef = useRef<() => Promise<void>>(async () => {});
+  const tickRef = useRef<(opts?: TickAttemptOptions) => Promise<void>>(async () => {});
+  // §39 — one tick at a time (see createTickCoalescer): the scheduled
+  // tick, the focus/visibility refresh and an explicit refresh all go
+  // through the same coalescer, so two ticks can never run
+  // concurrently and `refreshing` can never lie false while a read is
+  // still in flight. The coalescer's run closure reads tickRef
+  // fresh, so a queued follow-up always runs the newest tick.
+  const coalescerRef = useRef(createTickCoalescer((opts) => tickRef.current(opts)));
 
-  tickRef.current = async () => {
+  tickRef.current = async (opts?: TickAttemptOptions) => {
     if (stoppedRef.current) return;
     if (document.hidden) {
       // Don't fetch while hidden; check again soon.
@@ -279,13 +405,16 @@ export function usePolling(
       // attemptWithRetries): a tick still counts as ONE failure for
       // the backoff ladder below, so the ladder's semantics don't
       // change — the tick just gets 3 lottery tickets instead of 1
-      // against the shared-IP 429 storm.
+      // against the shared-IP 429 storm. §39 — a caller may pass a
+      // faster attempt plan (the new-round first read): shorter
+      // ceiling, more attempts, shorter gaps.
       ok = await attemptWithRetries(
         () => loadRef.current(),
-        MAX_TICK_ATTEMPTS,
-        TICK_RETRY_GAP_MS,
+        opts?.attempts ?? MAX_TICK_ATTEMPTS,
+        opts?.gapMs ?? TICK_RETRY_GAP_MS,
         () => stoppedRef.current,
         () => document.hidden,
+        opts?.timeoutMs ?? TICK_ATTEMPT_TIMEOUT_MS,
       );
     } finally {
       if (!stoppedRef.current) setRefreshing(false);
@@ -322,17 +451,24 @@ export function usePolling(
 
   scheduleRef.current = (delay: number) => {
     if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => void tickRef.current(), delay);
+    // §39 — the scheduled tick goes through the coalescer too: if a
+    // refresh-triggered tick is still running when the timer fires,
+    // this becomes its one follow-up run instead of a second
+    // concurrent tick.
+    timerRef.current = setTimeout(() => void coalescerRef.current.request(), delay);
   };
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (opts?: TickAttemptOptions) => {
     if (timerRef.current) clearTimeout(timerRef.current);
-    await tickRef.current();
+    // §39 — a refresh while a tick is running queues exactly one
+    // follow-up run (latest options win) instead of a second
+    // concurrent tick; the promise resolves when that run finishes.
+    await coalescerRef.current.request(opts);
   }, []);
 
   useEffect(() => {
     stoppedRef.current = false;
-    void tickRef.current();
+    void coalescerRef.current.request();
     const onVis = () => {
       if (!document.hidden) void refresh();
     };
