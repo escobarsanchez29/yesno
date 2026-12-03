@@ -2,6 +2,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { PmAmmClient, type MarketAccount } from "@pm-amm/sdk";
 import { PROGRAM_ID, RPC_URL, USDC_MINT } from "./constants";
+import { createRpcConnection } from "./rpcProxy";
 import { fetchMarkets, marketState, type MarketState } from "./pm-amm-helpers";
 
 export type { MarketState };
@@ -9,7 +10,9 @@ export type { MarketAccount };
 
 let _conn: Connection | null = null;
 export function getConnection(): Connection {
-  if (!_conn) _conn = new Connection(RPC_URL, "confirmed");
+  // §33: the HTTP transport falls back to the Helius proxy when the
+  // public RPC 429s / 5xx / fails at the network level.
+  if (!_conn) _conn = createRpcConnection(RPC_URL);
   return _conn;
 }
 

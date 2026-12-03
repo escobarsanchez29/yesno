@@ -41,6 +41,7 @@ import {
   shouldAdoptPing,
   writeBalancePing,
 } from "./balancePing";
+import { createRpcConnection } from "./rpcProxy";
 
 export type BurnerStatus = "loading" | "funding" | "ready" | "error";
 
@@ -184,7 +185,9 @@ class WalletStore {
     private storageKey: string,
     rpc: string,
   ) {
-    this.connection = new Connection(rpc, "confirmed");
+    // §33: the HTTP transport falls back to the Helius proxy when the
+    // public RPC 429s / 5xx / fails at the network level.
+    this.connection = createRpcConnection(rpc);
     this.snapshot = this.buildSnapshot();
   }
 
