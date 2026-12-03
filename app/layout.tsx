@@ -48,7 +48,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               <Logo size={30} />
             </Link>
             <nav className="topnav">
-              <Link href="/positions">My positions</Link>
+              <Link href="/positions">Positions</Link>
               <Link href="/settings">Settings</Link>
               <HeaderWallet />
             </nav>

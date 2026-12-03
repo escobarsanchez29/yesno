@@ -88,11 +88,14 @@ body::before {
 header.top {
   position: sticky; top: 0; z-index: 20;
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: nowrap;
   padding: 10px 0;
   background: rgba(250, 249, 247, 0.92);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--line);
 }
+/* §35: the logo never shrinks — it is the left anchor of the one-row header. */
+a.logo-link { flex-shrink: 0; }
 .logo-brand { display: inline-flex; align-items: center; gap: 9px; }
 /* v3 mark (§34 Part 2): one soft CSS drop-shadow gives the flat tile
    its lift — no shadow is baked into the SVG, so the favicon stays clean. */
@@ -130,15 +133,27 @@ a.logo-link:hover { text-decoration: none; }
    a page. Anchored under the pill, right-aligned, fits a 390px phone.
    It is a sibling of the pill (never a child — the pill clips overflow
    for its shine sweep). */
-.wallet-wrap { position: relative; }
+/* §35: the wallet control never shrinks or wraps — it is the right
+   anchor of the one-row header (the pill is the ONLY wallet control
+   in the header; "Connect wallet" lives in the popover). */
+.wallet-wrap { position: relative; flex-shrink: 0; }
 .wallet-pop {
   position: absolute; top: calc(100% + 8px); right: 0; z-index: 30;
   width: min(320px, calc(100vw - 32px));
   background: var(--card); border: 1px solid var(--line); border-radius: 16px;
   box-shadow: var(--shadow-lift); padding: 14px 16px; text-align: left;
+  /* §35: the status line renders a raw RPC error message, which can
+     contain a 44-char pubkey token ("failed to get balance of account
+     <key>") — it overflowed the popover (scrollW 373 vs clientW 318)
+     and expanded the 390px viewport to ~429. Break any token. */
+  overflow-wrap: anywhere;
 }
 .wallet-pop p { margin: 8px 0; }
 .wallet-pop .mono { font-size: 12px; }
+/* §35: the full 44-char address is one unbroken string — without a
+   break rule it overflowed the 320px popover and expanded the 390px
+   layout viewport (390 → 417 with the popover open). Break anywhere. */
+.wallet-pop .mono { overflow-wrap: anywhere; word-break: break-all; }
 
 /* ---- hero ---- */
 .hero { padding: 20px 0 4px; }
@@ -187,7 +202,10 @@ button:disabled { transform: none !important; }
 .card p strong { color: var(--ink); }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-all; }
 .small { font-size: 13px; color: var(--muted); }
-.error { color: var(--no); font-weight: 600; }
+.error { color: var(--no); font-weight: 600; overflow-wrap: anywhere; }
+/* §35: the wallet error line renders a raw JS error message, which can
+   contain a long unbroken token (e.g. an RPC URL) — without a break
+   rule it stretched the home page to ~462px at 390px viewport. */
 /* Calm wallet/faucet note — amber, not red: the wallet is not broken,
    the free faucet is just resting. (QA fix, 2 Dec 2026.) */
 .notice {
@@ -337,8 +355,12 @@ footer.foot { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--l
 @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 
 /* ---- header nav ---- */
-.topnav { display: flex; align-items: center; gap: 12px; }
-.topnav a { font-size: 15px; font-weight: 700; color: var(--ink); }
+/* §35: nav labels never wrap mid-label ("My" / "positions" on two
+   lines was the visible defect) and the row never wraps — below the
+   640px breakpoint the links hide entirely and live in the wallet
+   popover instead (Positions + Settings links there). */
+.topnav { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; min-width: 0; }
+.topnav a { font-size: 15px; font-weight: 700; color: var(--ink); white-space: nowrap; }
 
 /* ---- payoff preview (F1) ---- */
 .payoff { font-size: 14px; color: var(--muted); margin: 2px 0 0; }
@@ -630,8 +652,18 @@ footer.foot { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--l
   body { font-size: 15px; }
   .strip-row .mini { flex-basis: 230px; }
   .strip-row .live-card { flex-basis: 230px; }
-  .topnav a { display: none; } /* header keeps logo + wallet pill only */
-  .connect-btn { display: none; } /* "Connect wallet" lives in the wallet popover at this width */
+}
+
+/* §35: below 640px the header keeps logo + wallet pill only. The old
+   380px breakpoint was the bug itself — at 390px the nav links were
+   still visible, so logo + two links + Connect button + pill (about
+   620px of content in a 358px column) overflowed and wrapped. */
+@media (max-width: 640px) {
+  /* Direct children ONLY — the wallet popover lives inside .topnav too,
+     and its "My positions → / Settings →" links must stay visible. The
+     old `.topnav a` selector hid those as well (only noticeable now
+     that the popover carries both links). */
+  .topnav > a { display: none; } /* Positions + Settings live in the wallet popover at this width */
 }
 
 /* Wider screens: hero goes bigger, column stays narrow. */

@@ -8,11 +8,12 @@
 // separate nav link (app/layout.tsx) and still works.
 //
 // §34 — the pill shows the ACTIVE wallet: the play (burner) wallet by
-// default, or a connected Phantom / Solflare wallet. The header also
-// has a "Connect wallet" button (plus the same button in the popover,
-// for narrow screens where the header button hides) that opens the
-// wallet modal. Disconnecting returns to the play wallet. "Settings"
-// is linked from the popover too, so it stays reachable at 390px
+// default, or a connected Phantom / Solflare wallet. "Connect wallet"
+// lives ONLY in the popover (it opens the wallet modal) — never as a
+// second button in the header next to the pill (§35: the two side by
+// side crowded the header and pushed the pill onto a second row).
+// Disconnecting returns to the play wallet. "Positions" and "Settings"
+// are linked from the popover too, so they stay reachable at ≤640px
 // where the header nav links hide.
 //
 // A green dot means the wallet can trade right now.
@@ -136,11 +137,6 @@ export function HeaderWallet() {
 
   return (
     <div className="wallet-wrap" ref={wrapRef}>
-      {source === "burner" && (
-        <button type="button" className="chip connect-btn" onClick={onConnect}>
-          {connecting ? "Opening…" : "Connect wallet"}
-        </button>
-      )}
       <button
         type="button"
         className="wallet-pill"
@@ -213,6 +209,10 @@ export function HeaderWallet() {
             </p>
           )}
           <p className="small">
+            <Link href="/positions" onClick={() => setOpen(false)}>
+              My positions →
+            </Link>{" "}
+            ·{" "}
             <Link href="/settings" onClick={() => setOpen(false)}>
               Settings →
             </Link>
