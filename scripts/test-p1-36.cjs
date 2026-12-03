@@ -149,7 +149,13 @@ async function main() {
     check("positions races each transaction against a timeout", pos.includes("ACTIVITY_TX_TIMEOUT_MS"));
     check("positions fetches only unknown signatures", pos.includes("unknownSigs("));
     check("positions merges progressively inside the chunk loop", /for \(let i = 0; i < toFetch\.length; i \+= ACTIVITY_TX_CONCURRENCY\)[\s\S]*?setActivity\(mergeActivity\(local, onchain/.test(pos));
-    check("positions says the local log renders first", pos.includes("Local entries first"));
+    // §38 — the old check ("Local entries first") asserted the refresh
+    // reset the list to local-only at its start. That reset is exactly
+    // what dropped every on-chain-only entry on one failed RPC read
+    // (the §37 click-test's 2 Dec trades), so the refresh now starts
+    // from the entries already loaded — local log + kept on-chain —
+    // and a failed refresh drops nothing (see test-round-38 §3).
+    check("positions refresh starts from the entries already loaded", pos.includes("mergeActivity(local, onchainRef.current, walletAddr, pdaToId)"));
     check("positions shows a still-reading line while loading with entries", pos.includes("Still reading older on-chain history…"));
     check("positions notes when the fetch was capped", pos.includes("Only the newest on-chain trades were checked"));
   }

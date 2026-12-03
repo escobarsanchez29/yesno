@@ -23,7 +23,11 @@ import {
   type MarketView,
   type Position,
 } from "../../../lib/solana";
-import { usePolling } from "../../../lib/usePolling";
+import {
+  usePolling,
+  withTimeout,
+  TICK_ATTEMPT_TIMEOUT_MS,
+} from "../../../lib/usePolling";
 import { FreshnessLine } from "../../../lib/FreshnessLine";
 import { minOutput, postTradePrice, postTradePriceFromState, quoteSwap, quoteSwapFromState, type MarketState, type SwapQuote } from "../../../lib/pm-amm-helpers";
 import {
@@ -36,6 +40,7 @@ import { cachedState, loadView, saveView } from "../../../lib/marketViewCache";
 import { useBtcRound, selectLastRound, type BtcRound } from "../../../lib/useBtcRound";
 import {
   deriveRoundExpiry,
+  isRoundGap,
   resolveRoundPageState,
   type RoundExpiryStatus,
   type RoundPageState,
@@ -383,11 +388,34 @@ export default function MarketClient({ id }: { id: string }) {
     }
     if (prevRoundPda) setPrevView(views[1] ?? null);
     if (publicKey) {
-      try {
-        setPosition(await fetchPosition(pda, publicKey));
-      } catch {
-        // ignore; retry on next poll
-      }
+      // §38 — the position read rides OUTSIDE the market tick: it is
+      // auxiliary (the stamp attests the MARKET read), and awaiting it
+      // inside the timed attempt let one slow position read veto the
+      // whole tick. That is the §37 click-test's ~4.5 min frozen stamp
+      // at the start of a new round ("Live · updated 23:33:36" while
+      // the price sat at exactly 50%): the market read and the
+      // position read are two sequential RPC calls, and in a 429
+      // storm each can burn ~16s in web3.js' own 429 retries — two of
+      // them exceed the 20s attempt ceiling, so the tick failed even
+      // though the market read had succeeded. Home does one RPC call
+      // per tick, which is why its feed kept ticking in the same
+      // storm. The market read above decides the tick; the position
+      // lands whenever its own read answers (its own 20s ceiling, a
+      // stale answer dropped by the sequence guard), and the next poll
+      // retries it. Hypothesis (a) from the click-test — "the stamp
+      // only advances when the price changes" — is NOT in the code:
+      // applyTickResult stamps every successful tick unconditionally.
+      const seqAtLoad = seq;
+      void withTimeout(
+        fetchPosition(pda, publicKey),
+        TICK_ATTEMPT_TIMEOUT_MS,
+      )
+        .then((pos) => {
+          if (seqGuard.isCurrent(seqAtLoad)) setPosition(pos);
+        })
+        .catch(() => {
+          // ignore; retry on next poll
+        });
     }
   }, [pda, publicKey, id, prevRoundPda, seqGuard]);
   const {
@@ -669,9 +697,20 @@ export default function MarketClient({ id }: { id: string }) {
   // fired — the page showed a dead "Trading is closed" instead of the
   // designed gap state. An ended, not-yet-resolved round IS the gap:
   // last-round card + "next round is being created", with the
-  // position/claim UI kept below. (A resolved round keeps the ended
-  // UI with its claim path instead.)
-  const roundGap = isRound && round !== null && expired && !resolved;
+  // position/claim UI kept below.
+  // §38 — resolution does NOT end the gap (lib/roundExpired
+  // isRoundGap): the old round resolving on-chain is not the new
+  // round arriving. The §37 click-test showed the gap card vanish the
+  // moment the old round resolved, flashing the ended-market footer
+  // ("This market has ended — trading is closed.") until the Worker
+  // published the next round. The gap now persists from the old
+  // round's end until the Worker serves a new round — resolved or
+  // not — and the claim path stays visible below it the whole time.
+  const roundGap = isRoundGap({
+    isRound,
+    hasRound: round !== null,
+    expired,
+  });
   // §27 — keep the "awaiting resolution" predicate current (see the ref
   // declared above `load`): while this market has ended but the chain
   // has not confirmed the outcome, failed polls retry in 3s.
@@ -891,7 +930,14 @@ export default function MarketClient({ id }: { id: string }) {
     setNotice({ kind: "busy", text: "Checking the live price…" });
     let freshQuote = quote;
     try {
-      const [v] = await fetchMarketViews([pda]);
+      // §38 — the re-quote races the same 20s ceiling as the poll
+      // (lib/usePolling withTimeout): a hung read used to sit on
+      // "Checking the live price…" forever — the catch below only
+      // runs when the read REJECTS, and a hung RPC never rejects.
+      const [v] = await withTimeout(
+        fetchMarketViews([pda]),
+        TICK_ATTEMPT_TIMEOUT_MS,
+      );
       if (v) {
         setView(v);
         freshQuote = quoteSwap(v.account, dir, toRawCoins(amountValue));
@@ -1010,7 +1056,13 @@ export default function MarketClient({ id }: { id: string }) {
       let freshShares: number | null = null;
       try {
         if (pda && amountValue !== null) {
-          const [v] = await fetchMarketViews([pda]);
+          // §38 — same 20s ceiling as the poll (see doBuy above): a
+          // hung re-quote must fail fast, not sit on "Checking the
+          // live price…" forever.
+          const [v] = await withTimeout(
+            fetchMarketViews([pda]),
+            TICK_ATTEMPT_TIMEOUT_MS,
+          );
           if (v && !v.state.resolved) {
             setView(v);
             const dir: SwapDirection = side === "yes" ? "usdcToYes" : "usdcToNo";
@@ -1046,7 +1098,11 @@ export default function MarketClient({ id }: { id: string }) {
     setNotice({ kind: "busy", text: "Checking the live price…" });
     let sq: { held: number; q: SwapQuote } | null = null;
     try {
-      const [v] = await fetchMarketViews([pda]);
+      // §38 — same 20s ceiling as the poll (see doBuy above).
+      const [v] = await withTimeout(
+        fetchMarketViews([pda]),
+        TICK_ATTEMPT_TIMEOUT_MS,
+      );
       if (v && !v.state.resolved) {
         setView(v);
         sq = { held, q: quoteSwap(v.account, dir, Math.floor(held * 1_000_000)) };
@@ -1486,22 +1542,27 @@ export default function MarketClient({ id }: { id: string }) {
         </section>
       )}
 
-      {(expired || resolved) && !resolved && (
+      {(roundGap || ((expired || resolved) && !resolved)) && (
         <section className="card">
           {roundGap ? (
-            // §37 — the genuine between-rounds gap: the round has
-            // ended and the next one is not published yet. Show the
-            // designed gap state (the last-round card above already
-            // shows the ended round's result) — never a dead "Trading
-            // is closed" page while the next round is on its way.
-            // The round hook re-fetches every 3s in this state, so
-            // the page flips to the new round within seconds of the
-            // publish, with no manual reload.
+            // §38 — the gap card stays up from the old round's end
+            // until the Worker serves the new round — including after
+            // the old round resolves on-chain. The old gate
+            // (`!resolved`) dropped this card the moment the resolve
+            // tx landed, flashing the ended-market footer below
+            // until the next round appeared. The claim path (Your
+            // position, below) stays visible under it the whole time.
             <>
               <h2>The next round is being created</h2>
               <p>
-                Round #{round?.round} has ended. The next round starts in a
-                moment — this page will switch to it automatically.
+                Round #{round?.round} has ended
+                {resolved && winner ? ` — ${winner.toUpperCase()} won` : ""}.
+                The next round starts in a moment — this page will switch to it automatically.
+                {resolved && winner && winningBalance > 0
+                  ? " You won — claim your coins from Your position below."
+                  : resolved
+                    ? " Winners can claim from My positions."
+                    : ""}
               </p>
             </>
           ) : (

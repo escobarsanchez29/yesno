@@ -17,6 +17,8 @@
 //     10-minute blank. The local log always renders immediately.
 "use client";
 
+import type { OnChainSig } from "./tradeLog";
+
 /** How long the signatures list may take before the load gives up. */
 export const ACTIVITY_SIGS_TIMEOUT_MS = 10_000;
 /** How long ONE getTransaction may take before that signature is skipped. */
@@ -25,6 +27,15 @@ export const ACTIVITY_TX_TIMEOUT_MS = 8_000;
 export const ACTIVITY_MAX_TX_FETCH = 10;
 /** Transactions fetched concurrently per chunk (matches the old 5). */
 export const ACTIVITY_TX_CONCURRENCY = 5;
+/** §38 — max on-chain signatures kept across Activity refreshes
+ * (see mergeOnchainSigLists): history only grows by a few entries
+ * per round, so 100 is far more than a wallet accumulates in a day
+ * and still tiny in memory. */
+export const ACTIVITY_MAX_KEPT_ONCHAIN = 100;
+/** §38 — first background retry after a failed Activity load. */
+export const ACTIVITY_RETRY_BASE_MS = 15_000;
+/** §38 — background retries never wait longer than this. */
+export const ACTIVITY_RETRY_MAX_MS = 60_000;
 
 /**
  * Race a promise against a timeout. The loser keeps running in the
@@ -80,4 +91,49 @@ export function unknownSigs(
     if (out.length >= max) break;
   }
   return out;
+}
+
+/**
+ * §38 — merge freshly read on-chain signatures into the ones already
+ * loaded, newest first, deduplicated by signature, capped. Pure, so
+ * scripts/test-round-38.cjs can drive it without React.
+ *
+ * A refresh must NEVER drop entries a previous load already read:
+ * the old loadActivity rebuilt this list from scratch on every load,
+ * so one failed RPC read dropped every on-chain-only entry (the 2 Dec
+ * trades in the §37 click-test, right after a claim) until a later
+ * refresh fully succeeded — and a load that only checks the newest 25
+ * signatures would drop older ones the same way. Entries are
+ * immutable history (a signature never stops existing), so the union
+ * is always the right list; the cap only bounds memory. A fresh read
+ * of a known signature wins (same data, but the newer attribution
+ * stands if the market map changed).
+ */
+export function mergeOnchainSigLists(
+  prev: OnChainSig[],
+  next: OnChainSig[],
+): OnChainSig[] {
+  const bySig = new Map<string, OnChainSig>();
+  for (const s of [...next, ...prev]) {
+    if (!bySig.has(s.sig)) bySig.set(s.sig, s);
+  }
+  const out = [...bySig.values()].sort(
+    (a, b) => (b.blockTime ?? -1) - (a.blockTime ?? -1),
+  );
+  return out.slice(0, ACTIVITY_MAX_KEPT_ONCHAIN);
+}
+
+/**
+ * §38 — how long the background retry waits after a failed Activity
+ * load, by consecutive failure count (1-based): 15s, then 30s, then
+ * 60s, capped. Pure, so scripts/test-round-38.cjs can drive it.
+ * The wait matches the 15s poll heartbeat at first (a transient RPC
+ * storm usually clears within one interval) and backs off so a long
+ * outage does not hammer the RPC every 15s forever.
+ */
+export function nextActivityRetryDelay(failures: number): number {
+  return Math.min(
+    ACTIVITY_RETRY_BASE_MS * 2 ** Math.max(failures - 1, 0),
+    ACTIVITY_RETRY_MAX_MS,
+  );
 }

@@ -125,6 +125,34 @@ export function deriveRoundExpiry(input: RoundExpiryInput): RoundExpiryStatus {
 }
 
 /**
+ * §38 — the between-rounds gap: the page is still showing an ENDED
+ * round and the Worker has not served its replacement yet. Pure, so
+ * scripts/test-round-38.cjs can drive it without React.
+ *
+ * Resolution deliberately does NOT end the gap: the old round
+ * resolving on-chain is not the new round arriving. The §37
+ * click-test showed the gap card ("The next round is being created")
+ * vanish the moment the old round resolved, flashing the ended-market
+ * footer ("This market has ended — trading is closed.") until the
+ * Worker published the next round. The gap ends only when the Worker
+ * serves a new round (the round record flips to one that has not
+ * ended) — until then the page keeps showing the gap card + the claim
+ * path, whether the old round is resolved or still awaiting
+ * resolution. That is why `resolved` is deliberately NOT an input
+ * here: it must never be able to end the gap.
+ */
+export function isRoundGap(input: {
+  /** This is the BTC round page. */
+  isRound: boolean;
+  /** The Worker is still serving a round record as current. */
+  hasRound: boolean;
+  /** That round has ended (deriveRoundExpiry said "closed"). */
+  expired: boolean;
+}): boolean {
+  return input.isRound && input.hasRound && input.expired;
+}
+
+/**
  * §37 — what the round page may honestly show BEFORE any round
  * record exists (the `isRound && !round` early return in
  * MarketClient). This is only about PRESENCE — whether the Worker has

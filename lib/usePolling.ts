@@ -143,15 +143,35 @@ export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
- * §37 — the delay before the next poll, extracted pure from the tick
- * below so scripts/test-round-37.cjs can drive it without React. The
- * rule is unchanged from §27–§29: a success restarts the normal
- * interval (the backoff resets); the first failure retries fast (3s);
- * while awaiting a round resolution failures keep retrying in 3s
- * (bounded to 8, then capped at 10s); otherwise the backoff doubles
- * but never passes one poll interval (15s) — a storm that lasts
- * minutes must never silence a live page for minutes at a time.
+ * §38 — apply one tick's outcome to the freshness state. Pure, so
+ * scripts/test-round-38.cjs can drive it without React.
+ *
+ * The stamp advances on EVERY successful read, even when the price
+ * did not move: a successful read IS fresh data — the market was
+ * re-read from the chain just now. The §37 click-test froze the
+ * round page's stamp for ~4.5 min at the start of a new round while
+ * the price sat at exactly 50%: nothing here gates the stamp on a
+ * price change — the freeze was the TICK failing, not the stamp rule
+ * (see the MarketClient load fix: the auxiliary position read used
+ * to ride inside the timed market attempt and could veto the whole
+ * tick, so a successful market read never counted). A failed tick
+ * keeps the previous stamp (the UI then says "stale" with that
+ * time) and counts one more consecutive failure for the backoff
+ * ladder; a success resets the failures and stamps now.
  */
+export interface TickResultState {
+  failures: number;
+  lastUpdated: Date | null;
+}
+
+export function applyTickResult(
+  prev: TickResultState,
+  ok: boolean,
+  now: Date,
+): TickResultState {
+  if (ok) return { failures: 0, lastUpdated: now };
+  return { failures: prev.failures + 1, lastUpdated: prev.lastUpdated };
+}
 export interface PollDelayInput {
   /** The tick just finished succeeded. */
   ok: boolean;
@@ -222,6 +242,11 @@ export function usePolling(
 ): PollState {
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [failures, setFailures] = useState(0);
+  // §38 — ref mirror of lastUpdated, so the tick below can apply its
+  // outcome through the pure applyTickResult without reading a
+  // possibly-stale render closure (two ticks can run without a
+  // re-render in between when a focus refresh overlaps the schedule).
+  const lastUpdatedRef = useRef<Date | null>(null);
   // §26: true while a load is in flight, so the freshness line can say
   // "Updating…" instead of sitting on a stale timestamp after the tab
   // comes back from the background.
@@ -266,14 +291,18 @@ export function usePolling(
       if (!stoppedRef.current) setRefreshing(false);
     }
     if (stoppedRef.current) return;
-    if (ok) {
-      failuresRef.current = 0;
-      setFailures(0);
-      setLastUpdated(new Date());
-    } else {
-      failuresRef.current += 1;
-      setFailures(failuresRef.current);
-    }
+    // §38 — the stamp advances on EVERY successful read, even an
+    // unchanged price (see applyTickResult above): a success stamps
+    // now and resets the failures; a failure keeps the old stamp.
+    const next = applyTickResult(
+      { failures: failuresRef.current, lastUpdated: lastUpdatedRef.current },
+      ok,
+      new Date(),
+    );
+    failuresRef.current = next.failures;
+    lastUpdatedRef.current = next.lastUpdated;
+    setFailures(next.failures);
+    setLastUpdated(next.lastUpdated);
     // The next delay follows the §27–§29 rule, now in nextPollDelay
     // (extracted pure, §37): first failure retries fast (3s, §20
     // finding #8 — the first read unblocks the page), a success

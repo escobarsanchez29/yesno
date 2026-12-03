@@ -18,6 +18,8 @@ import {
   ACTIVITY_TX_CONCURRENCY,
   ACTIVITY_TX_TIMEOUT_MS,
   activitySectionState,
+  mergeOnchainSigLists,
+  nextActivityRetryDelay,
   unknownSigs,
   withTimeout,
 } from "../../lib/activityFetch";
@@ -506,12 +508,68 @@ export default function PositionsPage() {
   const [activityOnchainOk, setActivityOnchainOk] = useState<boolean | null>(null);
   const [activityError, setActivityError] = useState<string | null>(null);
   const [activityCapped, setActivityCapped] = useState(false);
+  // §38 — on-chain entries already loaded, kept across refreshes (see
+  // loadActivity): a failed refresh must never drop them. The ref
+  // holds OnChainSig (marketPda attribution), re-merged with the
+  // fresh local log + market map on every render of the list.
+  const onchainRef = useRef<OnChainSig[]>([]);
+  // Which wallet the kept entries belong to — a wallet change resets
+  // them, or the old wallet's trades would show under the new one.
+  const activityWalletRef = useRef<string | null>(null);
+  // Background retry after a failed load (see scheduleActivityRetry):
+  // one pending timer at a time, cleared on unmount / manual refresh.
+  const activityRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activityRetryFailuresRef = useRef(0);
+  const [activityRetryPending, setActivityRetryPending] = useState(false);
+  // Latest loadActivity for the retry timer (same ref pattern as
+  // lib/usePolling's loadRef: the timer fires after renders that
+  // re-created the callback).
+  const loadActivityRef = useRef<() => Promise<void>>(async () => {});
+  /**
+   * §38 — retry a failed Activity load in the background: the entries
+   * stay on screen and the "still reading" note is the only sign
+   * anything is pending. Backoff 15s → 30s → 60s (capped, see
+   * nextActivityRetryDelay); a manual refresh or a success clears it.
+   * One pending retry at a time.
+   */
+  const scheduleActivityRetry = useCallback(() => {
+    if (activityRetryTimerRef.current) return;
+    activityRetryFailuresRef.current += 1;
+    const delay = nextActivityRetryDelay(activityRetryFailuresRef.current);
+    setActivityRetryPending(true);
+    activityRetryTimerRef.current = setTimeout(() => {
+      activityRetryTimerRef.current = null;
+      setActivityRetryPending(false);
+      void loadActivityRef.current();
+    }, delay);
+  }, []);
   const loadActivity = useCallback(async () => {
     if (!publicKey) return;
+    // A manual refresh cancels any pending background retry — it loads now.
+    if (activityRetryTimerRef.current) {
+      clearTimeout(activityRetryTimerRef.current);
+      activityRetryTimerRef.current = null;
+    }
+    setActivityRetryPending(false);
     const walletAddr = publicKey.toBase58();
+    // A different wallet starts from scratch: the kept on-chain
+    // entries belong to the previous wallet.
+    if (activityWalletRef.current !== walletAddr) {
+      activityWalletRef.current = walletAddr;
+      onchainRef.current = [];
+    }
     const local = loadTradeLog();
-    // Local entries first — the on-chain fetch only adds to them.
-    setActivity(mergeActivity(local, [], walletAddr, {}));
+    const pdaToId: Record<string, string> = {};
+    for (const m of liveMarkets) pdaToId[m.pda.toBase58()] = m.id;
+    // §38 — NEVER reset the list to local-only at the start of a
+    // refresh: entries already loaded (local log + on-chain) stay
+    // visible while the new read runs. The old code set activity to
+    // local-only here, so one failed RPC read ("Failed to fetch" in
+    // the §37 click-test, right after a claim) dropped every
+    // on-chain-only entry — the 2 Dec trades — and they stayed gone
+    // until a later refresh fully succeeded. A failed refresh now
+    // changes nothing except the error note below.
+    setActivity(mergeActivity(local, onchainRef.current, walletAddr, pdaToId));
     setActivityLoading(true);
     setActivityCapped(false);
     try {
@@ -521,8 +579,6 @@ export default function PositionsPage() {
         ACTIVITY_SIGS_TIMEOUT_MS,
         "signatures",
       );
-      const pdaToId: Record<string, string> = {};
-      for (const m of liveMarkets) pdaToId[m.pda.toBase58()] = m.id;
       // Only signatures the log does not already know need a
       // transaction fetch — and at most 10 per load (bounded).
       const logged = new Set(local.map((e) => e.sig));
@@ -534,7 +590,11 @@ export default function PositionsPage() {
         sigs.filter((s) => !logged.has(s.signature)).length > toFetch.length,
       );
       const bySig = new Map(sigs.map((s) => [s.signature, s]));
-      const onchain: OnChainSig[] = [];
+      // §38 — accumulate into the kept list (union by sig) instead of
+      // a fresh per-load array: a load that only checks the newest 25
+      // signatures must not drop older entries, and a chunk that fails
+      // must not drop entries a previous load already read.
+      const fresh: OnChainSig[] = [];
       for (let i = 0; i < toFetch.length; i += ACTIVITY_TX_CONCURRENCY) {
         const chunk = toFetch.slice(i, i + ACTIVITY_TX_CONCURRENCY);
         const txs = await Promise.all(
@@ -562,7 +622,7 @@ export default function PositionsPage() {
             }
           }
           if (marketPda) {
-            onchain.push({
+            fresh.push({
               sig,
               blockTime: bySig.get(sig)?.blockTime ?? null,
               marketPda,
@@ -570,22 +630,40 @@ export default function PositionsPage() {
           }
         });
         // Progressive: show this chunk now, do not wait for the rest.
-        setActivity(mergeActivity(local, onchain, walletAddr, pdaToId));
+        onchainRef.current = mergeOnchainSigLists(onchainRef.current, fresh);
+        setActivity(mergeActivity(local, onchainRef.current, walletAddr, pdaToId));
       }
       setActivityOnchainOk(true);
       setActivityError(null);
+      // Success clears the retry ladder (a manual refresh already
+      // cleared any pending timer above).
+      activityRetryFailuresRef.current = 0;
     } catch (e) {
-      // On-chain history unreadable — the local log above still stands,
-      // and the section says so honestly instead of showing empty.
+      // On-chain history unreadable — the entries above still stand
+      // (local log + everything a previous load already read), and the
+      // section says so honestly instead of showing empty. Retry in
+      // the background.
       setActivityOnchainOk(false);
       setActivityError(e instanceof Error ? e.message : "Could not read on-chain history.");
+      scheduleActivityRetry();
     } finally {
       setActivityLoading(false);
       // §37 — the first load has completed (success or failure): only
       // now may the section say "No trades yet".
       setActivityLoaded(true);
     }
-  }, [publicKey, liveMarkets]);
+  }, [publicKey, liveMarkets, scheduleActivityRetry]);
+  loadActivityRef.current = loadActivity;
+
+  // §38 — never fire a background Activity retry after unmount.
+  useEffect(() => {
+    return () => {
+      if (activityRetryTimerRef.current) {
+        clearTimeout(activityRetryTimerRef.current);
+        activityRetryTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Load activity when the wallet is known (and again if the wallet
   // changes — a connected wallet has its own history).
@@ -1018,15 +1096,18 @@ export default function PositionsPage() {
         {activityOnchainOk === false && (
           <p className="small">
             Could not read on-chain history just now — showing the trades
-            recorded in this browser.
+            already loaded. Retrying in the background.
             {activityError ? ` (${activityError})` : ""}
           </p>
         )}
         {/* §37 — the empty state only after a confirmed empty read:
             activitySectionState returns "loading" until the first load
             completes, so "No trades yet" can never flash while the
-            wallet/history is still loading. */}
-        {activitySectionState({ loaded: activityLoaded, count: activity.length }) === "loading" ? (
+            wallet/history is still loading. §38 — a pending background
+            retry counts as still loading too: after a failed first
+            load the section must not declare "No trades yet" while a
+            retry is still to come. */}
+        {activitySectionState({ loaded: activityLoaded && !activityRetryPending, count: activity.length }) === "loading" ? (
           <p>Loading activity…</p>
         ) : activity.length === 0 ? (
           <p className="small">
@@ -1081,8 +1162,10 @@ export default function PositionsPage() {
                 what is known; this line says more is still coming
                 instead of leaving a silent half-loaded list. The cap
                 note says honestly when only the newest on-chain trades
-                were checked this load. */}
-            {activityLoading && (
+                were checked this load. §38 — the note also shows while
+                a background retry is pending: the entries stay visible
+                and this is the only sign a re-read is still to come. */}
+            {(activityLoading || activityRetryPending) && (
               <p className="small">Still reading older on-chain history…</p>
             )}
             {activityCapped && !activityLoading && (

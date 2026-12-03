@@ -186,9 +186,12 @@ async function main() {
     const pos = read("app/positions/page.tsx");
     check("page tracks whether the first Activity load completed", pos.includes("activityLoaded"));
     check("first load completion is set when the load settles", pos.includes("setActivityLoaded(true)"));
+    // §38 — a pending background retry counts as still loading too
+    // (see test-round-38 §3): after a failed first load the section
+    // must not declare "No trades yet" while a retry is still to come.
     check(
       "Activity renders through activitySectionState",
-      pos.includes("activitySectionState({ loaded: activityLoaded, count: activity.length })"),
+      pos.includes("activitySectionState({ loaded: activityLoaded && !activityRetryPending, count: activity.length })"),
     );
     check(
       "Activity loading text shows before the first load completes",
